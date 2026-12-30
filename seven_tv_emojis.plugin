@@ -8,13 +8,18 @@ import math
 import os
 import re
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.client import IncompleteRead
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 from uuid import uuid4
 
-from android.graphics import Bitmap, BitmapFactory, Canvas, Movie
-from android.graphics.drawable import BitmapDrawable, ColorDrawable
+from android.content.res import ColorStateList
+from android.graphics import Bitmap, BitmapFactory, Canvas, Movie, Paint, Rect
+from android.graphics.drawable import BitmapDrawable, ColorDrawable, GradientDrawable, RippleDrawable
 from android.os import SystemClock
 from android.text import (
     Annotation,
@@ -26,12 +31,12 @@ from android.text import (
 )
 from android.text.style import ImageSpan, ReplacementSpan
 from android.view import Gravity, MotionEvent, View
-from android.widget import BaseAdapter, GridView, HorizontalScrollView, ImageView, LinearLayout, PopupWindow, TextView
+from android.widget import BaseAdapter, GridView, HorizontalScrollView, ImageView, LinearLayout, PopupWindow, ProgressBar, TextView
 from android.widget import EditText as AndroidEditText
+from android.widget import FrameLayout, ScrollView
 from android_utils import run_on_ui_thread
 from base_plugin import BasePlugin, MethodHook
 from client_utils import (
-    PLUGINS_QUEUE,
     get_file_loader,
     get_last_fragment,
     get_notification_center,
@@ -40,11 +45,12 @@ from client_utils import (
 )
 from extera_utils.classes import Base, java_subclass, joverride
 from hook_utils import find_class, get_private_field, set_private_field
-from java import dynamic_proxy, jclass
+from java import dynamic_proxy, jclass, jarray, jint
 from java.io import FileOutputStream
-from java.lang import Integer, Object, System
+from java.lang import Boolean, Byte, Character, Double, Float, Integer, Long, Object, Short, System
 from java.lang.ref import WeakReference
 from java.nio import ByteBuffer
+from java.util import ArrayList
 from org.telegram.messenger import (
     AndroidUtilities,
     ApplicationLoader,
@@ -56,7 +62,7 @@ from org.telegram.tgnet import TLRPC, ConnectionsManager
 from org.telegram.ui.ActionBar import Theme
 from org.telegram.ui.Components import AnimatedEmojiSpan
 from ui.bulletin import BulletinHelper
-from ui.settings import EditText, Header, Switch, Text
+from ui.settings import Divider, Header, Input, Switch, Text
 
 __id__ = "seven_tv_emojis"
 __name__ = "7TV Emojis"
@@ -64,7 +70,7 @@ __description__ = (
     "Добавляет вкладку и подсказки 7TV и Twitch, показывает смайлы в поле ввода и загружает их "
     "как Telegram custom emoji при первой отправке."
 )
-__version__ = "0.1"
+__version__ = "0.4.1"
 __app_version__ = ">=12.1.1"
 __sdk_version__ = ">=1.4.4.3"
 __author__ = "@F1xTrack"
@@ -82,6 +88,9 @@ _VIDEO_PROFILES = (
     (8000, 20), (4000, 15), (2000, 12),
 )
 _WORD_RE = re.compile(r"\S+")
+_TILE_LAYOUT = "compact_v2"
+_PICKER_PREVIEW_DELAY = 200
+_PICKER_MENU_DELAY = 1300
 _CHANNEL_RE = re.compile(r"^[A-Za-z0-9_]{2,25}$")
 _USER_QUERY = """
 query($name: String!) {
@@ -116,19 +125,71 @@ def _utf16_offsets(text):
     return result
 
 
+def _parse_channels(value):
+    """Return normalized Twitch names and rejected entries without silent loss."""
+    names, invalid, seen = [], [], set()
+    for raw in re.split(r"[,\s]+", str(value or "").strip()):
+        if not raw:
+            continue
+        name = raw
+        if "://" in raw or raw.lower().startswith(("twitch.tv/", "www.twitch.tv/")):
+            parsed = urlparse(raw if "://" in raw else "https://" + raw)
+            if parsed.scheme.lower() not in ("http", "https") or parsed.netloc.lower() not in (
+                "twitch.tv", "www.twitch.tv",
+            ):
+                invalid.append(raw)
+                continue
+            name = parsed.path.strip("/")
+        if not _CHANNEL_RE.fullmatch(name):
+            invalid.append(raw)
+            continue
+        name = name.lower()
+        if name not in seen:
+            names.append(name)
+            seen.add(name)
+    return names, invalid
+
+
 def _channels(value):
-    result = []
-    seen = set()
-    for raw in re.split(r"[,\s]+", str(value or "")):
-        name = raw.strip().removeprefix("https://www.twitch.tv/").strip("/")
-        if _CHANNEL_RE.fullmatch(name) and name.lower() not in seen:
-            result.append(name.lower())
-            seen.add(name.lower())
-    return result
+    return _parse_channels(value)[0]
+
+
+def _surface_color(foreground):
+    # A subtle text-color tint remains visible on both light and dark panels.
+    return (int(foreground) & 0x00FFFFFF) | 0x14000000
+
+
+def _rounded_background(color, radius=12, stroke=None):
+    drawable = GradientDrawable()
+    drawable.setColor(int(color))
+    drawable.setCornerRadius(float(AndroidUtilities.dp(radius)))
+    if stroke is not None:
+        drawable.setStroke(AndroidUtilities.dp(2), int(stroke))
+    return drawable
+
+
+def _read_url(request, limit, timeout=20):
+    """Bounded retry for transient failures; called only by background workers."""
+    for attempt in range(3):
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                data = response.read(limit + 1)
+            if len(data) > limit:
+                raise ValueError("Response exceeds size limit")
+            if not data:
+                raise ValueError("Empty response")
+            return data
+        except HTTPError as exc:
+            if exc.code not in (408, 429, 500, 502, 503, 504) or attempt == 2:
+                raise
+        except (URLError, TimeoutError, ConnectionError, OSError, IncompleteRead):
+            if attempt == 2:
+                raise
+        time.sleep(0.4 * (2 ** attempt))
 
 
 def _choose_images(images):
-    """Use an actual CDN rendition, never resize it for Telegram upload."""
+    """Choose an actual CDN rendition before compact emoji conversion."""
     pngs = [
         image for image in images
         if image.get("mime") == "image/png"
@@ -166,14 +227,60 @@ def _choose_animation(images, source):
 
 
 def _tile_origins(width, height, size=100):
-    """Return square crop origins. Padding is transparent; pixels are unscaled."""
+    """One inline strip; choose the integer aspect with least empty area."""
     if width <= 0 or height <= 0:
         return []
-    return [
-        (x, y)
-        for y in range(0, height, size)
-        for x in range(0, width, size)
-    ]
+    floor = max(1, min(8, width // height))
+    ceil = max(1, min(8, math.ceil(width / height)))
+    count = floor if width * width <= floor * ceil * height * height else ceil
+    return [(index * size, 0) for index in range(count)]
+
+
+def _near_square(width, height):
+    # Integer comparison keeps the inclusive 10% boundary exact.
+    return height > 0 and height <= width and width * 10 <= height * 11
+
+
+def _draw_emote_tile(canvas, width, height, left, top, draw, bounds=None):
+    x0, y0, x1, y1 = bounds or (0, 0, width, height)
+    width, height = x1 - x0, y1 - y0
+    columns = len(_tile_origins(width, height))
+    scale = min(columns * 100.0 / width, 100.0 / height)
+    offset_x = (columns * 100.0 - width * scale) / 2.0
+    offset_y = (100.0 - height * scale) / 2.0
+    # Keep very thin artwork on a pixel center instead of between two pixels.
+    if width * scale < 1:
+        offset_x = math.floor(offset_x) + 0.5
+    if height * scale < 1:
+        offset_y = math.floor(offset_y) + 0.5
+    canvas.save()
+    try:
+        canvas.translate(offset_x - left, offset_y - top)
+        canvas.scale(scale, scale)
+        draw(float(-x0), float(-y0))
+    finally:
+        canvas.restore()
+
+
+def _bitmap_bounds(bitmap):
+    """Retain every nontransparent pixel, including antialiased edges."""
+    width, height = int(bitmap.getWidth()), int(bitmap.getHeight())
+    if width <= 0 or height <= 0 or width * height > 4 * 1024 * 1024:
+        raise ValueError("Invalid emote image dimensions")
+    pixels = jarray(jint)(width * height)
+    bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+    try:
+        # Scan the native buffer, avoiding one JNI lookup per pixel per frame.
+        pixels = memoryview(pixels).cast("B").cast("i")
+    except TypeError:
+        pass  # Older bridges may expose only the Java array sequence protocol.
+    x0, y0, x1, y1 = width, height, 0, 0
+    for index, color in enumerate(pixels):
+        if (int(color) >> 24) & 255:
+            y, x = divmod(index, width)
+            x0, y0 = min(x0, x), min(y0, y)
+            x1, y1 = max(x1, x + 1), max(y1, y + 1)
+    return (x0, y0, x1, y1) if x1 > x0 and y1 > y0 else None
 
 
 def _picker_items(emotes, query, channel=None):
@@ -197,12 +304,14 @@ class _Emote:
     __slots__ = (
         "animation_url", "channel", "channel_avatar_url", "channel_display_name", "code", "emote_id",
         "preview_animation_url", "preview_url", "source_url", "provider",
+        "source_width", "source_height",
     )
 
     def __init__(
         self, channel, code, emote_id, source_url, preview_url,
         animation_url=None, preview_animation_url=None,
         channel_avatar_url=None, channel_display_name=None, provider="7TV",
+        source_width=0, source_height=0,
     ):
         self.channel = channel
         self.channel_avatar_url = channel_avatar_url
@@ -214,6 +323,7 @@ class _Emote:
         self.animation_url = animation_url
         self.preview_animation_url = preview_animation_url
         self.provider = provider
+        self.source_width, self.source_height = int(source_width), int(source_height)
 
 
 def _emote_source(emote):
@@ -250,12 +360,11 @@ def _parse_twitch_emotes(items, channel=None):
             continue
         base = f"https://static-cdn.jtvnw.net/emoticons/v2/{emote_id}"
         animated = item.get("animated") is True
-        # The 2x rendition is normally 56px high; 3x is 112px and would
-        # unnecessarily split a square Twitch emote into four 100px tiles.
+        # Compact conversion scales the visible bounds, so use the sharpest source.
         emotes.append(_Emote(
             channel or _TWITCH_GLOBAL, code, "twitch_" + emote_id,
-            base + "/static/dark/2.0", base + "/static/dark/1.0",
-            base + "/animated/dark/2.0" if animated else None,
+            base + "/static/dark/3.0", base + "/static/dark/1.0",
+            base + "/animated/dark/3.0" if animated else None,
             base + "/animated/dark/1.0" if animated else None,
             channel_display_name=channel or "Twitch", provider="Twitch",
         ))
@@ -293,6 +402,44 @@ class _SendHook(MethodHook):
             BulletinHelper.show_error(f"7TV: не удалось подготовить сообщение: {exc}")
 
 
+class _MessageFieldHook(MethodHook):
+    def __init__(self, plugin, editor=False):
+        self.plugin = plugin
+        self.editor = editor
+
+    def after_hooked_method(self, param):
+        if self.editor:
+            self.plugin._attach_message_field(param.thisObject)
+        else:
+            owner = param.thisObject
+            run_on_ui_thread(lambda: self.plugin._attach_editor(owner, self.plugin._input_account(owner)), 1)
+
+
+class _OutgoingMessageHook(MethodHook):
+    def __init__(self, plugin, layout=None):
+        self.plugin = plugin
+        self.layout = layout
+
+    def before_hooked_method(self, param):
+        layout = self.layout
+        try:
+            if layout is None:
+                layout = self.plugin._outgoing_layout(param.method)
+            if layout is None:
+                return
+            if layout[0] == "media":
+                self.plugin._prepare_media_submission(param)
+            elif layout[0] == "documents":
+                self.plugin._prepare_document_submission(param, layout[1])
+            else:
+                self.plugin._prepare_outgoing(param, layout)
+        except Exception as exc:
+            # Do not silently send a raw code if preparation failed.
+            self.plugin.log(f"7TV: outgoing preparation failed: {exc}")
+            param.setResult(Integer(0) if layout and layout[0] == "edit" else None)
+            BulletinHelper.show_error(f"7TV: не удалось подготовить сообщение: {exc}")
+
+
 class _EntitiesHook(MethodHook):
     def __init__(self, plugin):
         self.plugin = plugin
@@ -305,6 +452,7 @@ class _EntitiesHook(MethodHook):
                 account = int(param.thisObject.JA.currentAccount)
             box = param.args[0]
             if box is not None and box[0] is not None:
+                self.plugin._remember_choices(box[0], account)
                 converted = self.plugin._convert_entities(box[0], account)
                 if converted is not None:
                     box[0] = converted
@@ -339,7 +487,7 @@ class _EnterEmojiPanelHook(MethodHook):
     def after_hooked_method(self, param):
         try:
             enter = param.thisObject
-            panel = enter.getEmojiView()
+            panel = self.plugin._input_panel(enter)
             if panel is not None:
                 self.plugin._attach_emoji_panel(panel, enter)
         except Exception as exc:
@@ -360,11 +508,24 @@ class _EmojiPagerHook(MethodHook):
             owner = state["owner_ref"].get()
             tabs = get_private_field(owner, "currentTabs") if owner is not None else None
             if tabs is not None:
-                state["native_count"] = int(tabs.size()) - int(self.plugin._native_picker_tab_present(state, tabs))
+                state["native_count"] = (
+                    int(tabs.size())
+                    - int(self.plugin._native_picker_tab_present(state, tabs))
+                    - self.plugin._external_picker_tab_count(state, tabs)
+                )
             if self.plugin._panel_available(state):
+                if (tabs is not None and self.plugin._external_picker_tab_count(state, tabs)
+                        and not self.plugin._native_picker_tab_present(state, tabs)):
+                    # Reserve the well-known fourth slot for 7TV before another plugin's page.
+                    self.plugin._add_native_picker_tab(state)
+                    state["native_count"] = (
+                        int(tabs.size())
+                        - int(self.plugin._native_picker_tab_present(state, tabs))
+                        - self.plugin._external_picker_tab_count(state, tabs)
+                    )
                 # setResult takes Object. Plain Python int is boxed as Long;
                 # the int-returning Java method requires an actual Integer.
-                param.setResult(Integer(4))
+                param.setResult(Integer(self.plugin._expected_picker_tab_count(state)))
             return
         if self.operation == "getItemPosition":
             root = self.plugin._panel_view(state, "root")
@@ -372,7 +533,7 @@ class _EmojiPagerHook(MethodHook):
                 param.setResult(Integer(-2))  # PagerAdapter.POSITION_NONE.
             return
         position = int(param.args[1] if self.operation == "instantiateItem" else param.args[0])
-        if position != 3 or not self.plugin._panel_available(state):
+        if position != self.plugin._picker_position(state) or not self.plugin._panel_available(state):
             return
         if self.operation == "getPageTitle":
             param.setResult("7TV")
@@ -422,7 +583,52 @@ class _PickerClick(dynamic_proxy(jclass("android.widget.AdapterView$OnItemClickL
         self.state = state
 
     def onItemClick(self, parent, view, position, item_id):
+        if int(SystemClock.uptimeMillis()) < self.state.get("suppress_click_until", 0):
+            return
         self.plugin._pick_emote(self.state, int(position))
+
+
+class _PickerLongClick(dynamic_proxy(jclass("android.widget.AdapterView$OnItemLongClickListener"))):
+    def __init__(self, plugin, state):
+        super().__init__()
+        self.plugin, self.state = plugin, state
+
+    def onItemLongClick(self, parent, view, position, item_id):
+        if not self.plugin._panel_available(self.state) or not 0 <= int(position) < len(self.state["items"]):
+            return False
+        return self.plugin._begin_picker_preview(self.state, parent, view, int(position))
+
+
+class _PickerTouch(dynamic_proxy(jclass("android.view.View$OnTouchListener"))):
+    def __init__(self, plugin, state):
+        super().__init__()
+        self.plugin, self.state = plugin, state
+
+    def onTouch(self, view, event):
+        try:
+            return self.plugin._picker_touch(self.state, view, event)
+        except Exception as exc:
+            self.plugin._dismiss_picker_preview()
+            self.plugin.log(f"7TV: picker gesture failed: {exc}")
+            return True
+
+
+class _PreviewAction(dynamic_proxy(jclass("android.view.View$OnClickListener"))):
+    def __init__(self, plugin, session, action):
+        super().__init__()
+        self.plugin, self.session, self.action = plugin, session, action
+
+    def onClick(self, _view):
+        self.plugin._picker_preview_action(self.session, self.action)
+
+
+class _PreviewDismiss(dynamic_proxy(jclass("android.widget.PopupWindow$OnDismissListener"))):
+    def __init__(self, plugin, session):
+        super().__init__()
+        self.plugin, self.session = plugin, session
+
+    def onDismiss(self):
+        self.plugin._dismiss_picker_preview(self.session, dismiss_window=False)
 
 
 class _PickerChannelClick(dynamic_proxy(jclass("android.view.View$OnClickListener"))):
@@ -434,6 +640,15 @@ class _PickerChannelClick(dynamic_proxy(jclass("android.view.View$OnClickListene
 
     def onClick(self, _view):
         self.plugin._select_picker_channel(self.state, self.channel)
+
+
+class _PickerAction(dynamic_proxy(jclass("android.view.View$OnClickListener"))):
+    def __init__(self, plugin, state, action):
+        super().__init__()
+        self.plugin, self.state, self.action = plugin, state, action
+
+    def onClick(self, _view):
+        self.plugin._picker_action(self.state, self.action)
 
 
 class _PickerSearch(dynamic_proxy(TextWatcher)):
@@ -478,12 +693,17 @@ class _ComposerWatcher(Base):
         self.revision = 0
         self.choices = {}
         self.suggestion_popup = None
+        self.suggestion_scroll = None
         self.suggestion_row = None
         self.suggestion_records = []
+        self.suggestion_signature = None
+        self.suggestion_colors = None
+        self.pending_literal = None
 
     @joverride()
     def beforeTextChanged(self, text, start, count, after):
-        pass
+        if not self.busy:
+            self.plugin._capture_emote_backspace(self, text, int(start), int(count), int(after))
 
     @joverride()
     def onTextChanged(self, text, start, before, count):
@@ -494,6 +714,7 @@ class _ComposerWatcher(Base):
     def afterTextChanged(self, editable):
         if not self.busy:
             self.revision += 1
+            self.plugin._restore_emote_code(self, editable)
             self.plugin._decorate(self, editable)
 
 
@@ -512,6 +733,18 @@ class _ComposerSuggestionClick(dynamic_proxy(jclass("android.view.View$OnClickLi
         )
 
 
+class _CompactPickerClick(dynamic_proxy(jclass("android.view.View$OnClickListener"))):
+    def __init__(self, plugin, state, show):
+        super().__init__()
+        self.plugin, self.state, self.show = plugin, state, show
+
+    def onClick(self, _view):
+        if not self.plugin._panel_available(self.state):
+            return
+        self.state["compact_selected"] = self.show
+        self.plugin._refresh_compact_panel(self.state)
+
+
 @java_subclass(ReplacementSpan)
 class _AnimatedPreviewSpan(Base):
     def __init__(self, movie, width, height):
@@ -528,21 +761,26 @@ class _AnimatedPreviewSpan(Base):
     def getSize(self, paint, text, start, end, metrics):
         if metrics is not None:
             original = paint.getFontMetricsInt()
-            metrics.ascent = original.ascent
-            metrics.descent = original.descent
-            metrics.top = original.top
-            metrics.bottom = original.bottom
+            center = (int(original.ascent) + int(original.descent)) / 2.0
+            metrics.ascent = min(int(original.ascent), math.floor(center - self.height / 2.0))
+            metrics.descent = max(int(original.descent), int(metrics.ascent) + self.height)
+            metrics.top = min(int(original.top), int(metrics.ascent))
+            metrics.bottom = max(int(original.bottom), int(metrics.descent))
         return self.width
 
     @joverride()
     def draw(self, canvas, text, start, end, x, top, baseline, bottom, paint):
+        if self.bitmap is None or self.bitmap.isRecycled():
+            return
         duration = max(1, int(self.movie.duration()))
         self.movie.setTime(int(SystemClock.uptimeMillis() % duration))
         self.bitmap.eraseColor(0)
         self.movie.draw(self.surface, 0.0, 0.0)
         canvas.save()
         try:
-            canvas.translate(float(x), float(baseline + paint.getFontMetricsInt().ascent))
+            metrics = paint.getFontMetricsInt()
+            image_top = baseline + (int(metrics.ascent) + int(metrics.descent) - self.height) / 2.0
+            canvas.translate(float(x), float(image_top))
             canvas.scale(
                 self.width / float(self.movie.width()),
                 self.height / float(self.movie.height()),
@@ -569,15 +807,27 @@ class SevenTvEmojisPlugin(BasePlugin):
         self._enabled = bool(self.get_setting("enabled", True))
         self._channels_text = str(self.get_setting("channels", "") or "")
         self._generation = 0
+        self._catalog_generation = 0
+        self._catalog_loading = False
+        self._catalog_errors = []
+        self._network_pool = None
+        self._catalog_pool = None
         self._emotes = {}
         self._emotes_by_code = {}
-        self._status = "Укажите Twitch-каналы в настройках"
+        self._status = "Загрузка каталога…"
         self._editors = {}
         self._media_accounts = {}
+        self._wire_choices = {}
+        self._outgoing = {}
+        self._send_progress = {}
+        self._send_progress_tokens = {}
         self._markers = {}
         self._visuals = {}
         self._previews = {}
+        self._source_dimensions = {}
+        self._content_bounds = {}
         self._loading_previews = set()
+        self._preview_errors = set()
         self._channel_avatar_bitmaps = {}
         self._loading_channel_avatars = set()
         self._channel_avatar_urls = {}
@@ -593,12 +843,15 @@ class SevenTvEmojisPlugin(BasePlugin):
         self._panels_by_adapter = {}
         self._picker_adapter_hooks = set()
         self._picker_status = "Ожидание открытия панели"
+        self._picker_preview = None
 
         files = ApplicationLoader.applicationContext.getFilesDir().getAbsolutePath()
         self._storage = Path(str(files)) / "seven_tv_emojis"
         self._storage.mkdir(parents=True, exist_ok=True)
         self._cache_path = self._storage / "documents.json"
         self._doc_cache = self._read_cache()
+        self._migrate_render_cache()
+        self._restore_catalog()
 
         enter_class = find_class("org.telegram.ui.Components.ChatActivityEnterView")
         media_class = find_class("org.telegram.messenger.MediaDataController")
@@ -611,6 +864,8 @@ class SevenTvEmojisPlugin(BasePlugin):
         self.hook_all_methods(enter_class, "sendMessageInternal", _SendHook(self))
         self.hook_all_methods(enter_class, "doneEditingMessage", _SendHook(self, True))
         self.hook_all_methods(media_class, "getEntities", _EntitiesHook(self))
+        self._setup_message_fields()
+        self._setup_outgoing_hooks()
         self._setup_picker_hooks()
         run_on_ui_thread(self._attach_current_chat)
         self._reload_channels()
@@ -618,9 +873,26 @@ class SevenTvEmojisPlugin(BasePlugin):
     def on_plugin_unload(self):
         self._alive = False
         self._generation += 1
+        for name in ("_network_pool", "_catalog_pool"):
+            pool = getattr(self, name, None)
+            if pool is not None:
+                pool.shutdown(wait=False)
         run_on_ui_thread(self._cleanup_ui)
 
+    def _submit_network(self, worker, catalog=False):
+        if not self._alive:
+            return
+        name = "_catalog_pool" if catalog else "_network_pool"
+        pool = getattr(self, name, None)
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=1 if catalog else 4,
+                                      thread_name_prefix="7TV-catalog" if catalog else "7TV-preview")
+            setattr(self, name, pool)
+        pool.submit(worker)
+
     def _cleanup_ui(self):
+        self._dismiss_picker_preview()
+        self._clear_send_progress()
         self._refresh_emoji_panels()
         for state in tuple(self._panels.values()):
             self._clear_picker_cells(state)
@@ -642,49 +914,83 @@ class SevenTvEmojisPlugin(BasePlugin):
         self._markers.clear()
         self._visuals.clear()
         self._pending.clear()
+        self._outgoing.clear()
+        self._wire_choices.clear()
 
     def create_settings(self):
         return [
-            Header(text="7TV и Twitch в сообщениях"),
+            Header(text="7TV и Twitch"),
             Switch(
-                key="enabled",
-                text="Показывать и отправлять 7TV и Twitch",
-                default=True,
-                on_change=self._on_enabled,
+                key="enabled", text="Включить смайлы", default=True,
+                subtext="Вкладка 7TV и подсказки при вводе сообщения",
+                icon="msg_stickers", on_change=self._on_enabled,
             ),
-            EditText(
-                key="channels",
-                hint="t2x2, bratishkinoff",
-                default="",
-                multiline=True,
-                max_length=2000,
-                on_change=self._on_channels,
+            Divider(text="Для отправки нужен Telegram Premium. Введите код смайла или выберите его во вкладке 7TV."),
+            Header(text="Каталог"),
+            Input(
+                key="channels", text="Twitch-каналы", default="",
+                subtext="Имена или ссылки через запятую: t2x2, bratishkinoff",
+                icon="msg_groups", on_change=self._on_channels,
             ),
             Text(
-                text="Обновить смайлы каналов",
-                subtext="Глобальные Twitch-эмодзи и наборы каналов Twitch/7TV",
-                accent=True,
-                on_click=self._on_reload,
+                text="Обновить каталог", subtext=self._catalog_summary(),
+                icon="msg_retry", accent=True, on_click=self._on_reload,
             ),
-            Text(text="Состояние", subtext=getattr(self, "_status", "")),
-            Text(text="Вкладка 7TV", subtext=getattr(self, "_picker_status", "")),
+            Divider(text="Глобальные Twitch-смайлы доступны сразу. Добавьте каналы, чтобы загрузить их Twitch- и 7TV-наборы."),
+            Header(text="Помощь"),
             Text(
-                text="Загрузка в Telegram",
-                subtext=(
-                    "Первое отправление смайла создаёт личный emoji-пак. "
-                    "Широкие изображения делятся на квадраты 100×100 без сжатия."
-                ),
+                text="Как пользоваться", icon="msg_info",
+                subtext="Ввод кодов, одинаковые имена и первая отправка",
+                create_sub_fragment=self._usage_settings,
             ),
             Text(
-                text="Telegram Premium",
-                subtext="Для отправки custom emoji аккаунту нужен Premium.",
+                text="Диагностика", icon="msg_settings",
+                subtext="Состояние каталога и подключения вкладки",
+                create_sub_fragment=self._diagnostic_settings,
             ),
         ]
+
+    def _catalog_summary(self):
+        if getattr(self, "_catalog_loading", False):
+            return "Обновляем смайлы…"
+        count = len(getattr(self, "_emotes", {}))
+        if getattr(self, "_catalog_errors", []):
+            return (f"Доступно смайлов: {count}. Часть источников недоступна."
+                    if count else "Не удалось загрузить каталог. Нажмите, чтобы повторить.")
+        return f"Доступно смайлов: {count}" if count else "Нажмите, чтобы загрузить смайлы"
+
+    def _usage_settings(self):
+        return [
+            Header(text="Смайлы в сообщениях"),
+            Text(text="Введите код", subtext="Например, Kappa отдельным словом. Знаки !, : и . перед кодом не нужны."),
+            Text(text="Выберите источник", subtext="Если код одинаковый у разных смайлов, выберите нужный вариант в подсказках или вкладке 7TV."),
+            Text(text="Отправьте код как текст", subtext="Поставьте курсор сразу после смайла и нажмите Backspace: он вернётся в текст и не заменится при отправке. Следующее нажатие удаляет букву."),
+            Text(text="Отправьте сообщение", subtext="При первой отправке смайл загружается в ваш личный emoji-пак. Дождитесь индикатора загрузки — сообщение отправится автоматически."),
+            Divider(text="Прозрачные края убираются. Удерживание во вкладке увеличивает смайл, затем открывает меню действий. Отпустите раньше меню, чтобы закрыть превью."),
+        ]
+
+    def _diagnostic_settings(self):
+        errors = getattr(self, "_catalog_errors", [])
+        return [
+            Header(text="Диагностика"),
+            Text(text="Версия", subtext=__version__),
+            Text(text="Каталог", subtext=self._catalog_summary()),
+            Text(text="Вкладка 7TV", subtext=getattr(self, "_picker_status", "Ожидание открытия панели")),
+            Text(text="Последняя операция", subtext=getattr(self, "_status", "")),
+            Text(text="Источники", subtext="\n".join(errors) if errors else "Ошибок загрузки нет"),
+            Divider(text="При проблеме откройте панель смайликов и скопируйте строки с 7TV: из лога плагина."),
+        ]
+
+    def _cancel_deferred_sends(self):
+        self._generation += 1
+        self._pending.clear()
+        self._outgoing.clear()
+        run_on_ui_thread(self._clear_send_progress)
 
     def _on_enabled(self, value):
         self._enabled = bool(value)
         if not self._enabled:
-            self._pending.clear()
+            self._cancel_deferred_sends()
         run_on_ui_thread(self._refresh_ui)
 
     def _refresh_ui(self):
@@ -692,12 +998,27 @@ class SevenTvEmojisPlugin(BasePlugin):
         self._refresh_emoji_panels()
 
     def _on_channels(self, value):
-        self._channels_text = str(value or "")
-        self._pending.clear()
+        names, invalid = _parse_channels(value)
+        if invalid or len(str(value)) > 2000:
+            self.set_setting("channels", self._channels_text, reload_settings=True)
+            BulletinHelper.show_error(
+                "Проверьте Twitch-каналы: " + ", ".join(invalid[:3])
+                if invalid else "Список каналов слишком длинный (до 2000 символов)"
+            )
+            return
+        normalized = ", ".join(names)
+        unchanged = names == _channels(self._channels_text)
+        self._channels_text = normalized
+        if normalized != str(value):
+            self.set_setting("channels", normalized, reload_settings=True)
+        if unchanged:
+            return
+        self._cancel_deferred_sends()
         self._reload_channels()
 
     def _on_reload(self, _view):
-        self._reload_channels()
+        if not self._catalog_loading:
+            self._reload_channels()
 
     def _premium(self, account):
         if not self._enabled:
@@ -719,19 +1040,55 @@ class SevenTvEmojisPlugin(BasePlugin):
         temp.write_text(json.dumps(self._doc_cache, ensure_ascii=False), "utf-8")
         os.replace(temp, self._cache_path)
 
+    def _migrate_render_cache(self):
+        changed = False
+        for cache in self._doc_cache.values():
+            if isinstance(cache, dict) and cache.get("render_schema") != _TILE_LAYOUT:
+                # Keep owned packs; old documents contain irreversible padding.
+                cache["emotes"], cache["parts"], cache["tile_layout"] = {}, {}, {}
+                cache["render_schema"] = _TILE_LAYOUT
+                changed = True
+        if changed:
+            self._save_cache()
+
     def _account_cache(self, account):
         user_id = int(UserConfig.getInstance(int(account)).getClientUserId())
-        return self._doc_cache.setdefault(str(user_id), {"packs": [], "emotes": {}})
+        cache = self._doc_cache.setdefault(str(user_id), {"packs": [], "emotes": {}})
+        cache.setdefault("render_schema", _TILE_LAYOUT)
+        return cache
 
     def _cached_tiles(self, account, emote_id):
         tiles = self._account_cache(account)["emotes"].get(emote_id)
         if not isinstance(tiles, list) or not tiles:
             return None
+        if (len(tiles) > 1 and self._account_cache(account).get("tile_layout", {}).get(emote_id) != _TILE_LAYOUT
+                and self._near_square_emote(emote_id)):
+            return None  # Rebuild older near-square emoji which were split.
         try:
             result = [(int(item["id"]), str(item["alt"])) for item in tiles]
             return result if all(doc > 0 and alt for doc, alt in result) else None
         except (KeyError, TypeError, ValueError):
             return None
+
+    def _near_square_emote(self, emote_id):
+        dimensions = getattr(self, "_source_dimensions", {}).get(emote_id)
+        if dimensions is None:
+            for suffix in ("png", "gif"):
+                path = self._storage / f"source_{emote_id}.{suffix}"
+                if not path.exists():
+                    continue
+                try:
+                    image = BitmapFactory.decodeFile(str(path)) if suffix == "png" else Movie.decodeFile(str(path))
+                    if image is None:
+                        continue
+                    dimensions = (int(image.getWidth()), int(image.getHeight())) if suffix == "png" else (int(image.width()), int(image.height()))
+                    if suffix == "png":
+                        image.recycle()
+                    self._source_dimensions[emote_id] = dimensions
+                    break
+                except Exception:
+                    pass
+        return dimensions is not None and _near_square(*dimensions)
 
     @staticmethod
     def _gql(query, variables):
@@ -741,18 +1098,21 @@ class SevenTvEmojisPlugin(BasePlugin):
             data=body,
             headers={"Content-Type": "application/json", "User-Agent": "exteraGram-7TV/2"},
         )
-        with urlopen(request, timeout=20) as response:
-            result = json.load(response)
+        result = json.loads(_read_url(request, 4 * 1024 * 1024))
         if result.get("errors"):
             raise RuntimeError(str(result["errors"][0].get("message", "7TV error")))
         return result["data"]
 
     def _reload_channels(self):
-        self._generation += 1
-        generation = self._generation
+        self._catalog_generation += 1
+        generation = self._catalog_generation
+        self._catalog_loading = True
+        getattr(self, "_preview_errors", set()).clear()
         names = _channels(self._channels_text)
         self._status = "Загрузка Twitch и 7TV: " + ", ".join(names) if names else "Загрузка глобальных Twitch-эмодзи"
-        run_on_queue(lambda: self._fetch_channels(generation, names), PLUGINS_QUEUE, 800)
+        self.set_setting("_status", self._status, reload_settings=True)
+        run_on_ui_thread(self._refresh_emoji_panels)
+        self._submit_network(lambda: self._fetch_channels(generation, names), catalog=True)
 
     def _fetch_twitch_emotes(self, channel=None):
         if channel is not None and not _CHANNEL_RE.fullmatch(channel):
@@ -765,10 +1125,7 @@ class SevenTvEmojisPlugin(BasePlugin):
                 f"{_TWITCH_CATALOG_URL}/{route}",
                 headers={"User-Agent": "exteraGram-7TV/2", "Accept": "application/json"},
             )
-            with urlopen(request, timeout=15) as response:
-                raw = response.read(4 * 1024 * 1024 + 1)
-            if len(raw) > 4 * 1024 * 1024:
-                raise ValueError("Twitch catalogue exceeds 4 MB")
+            raw = _read_url(request, 4 * 1024 * 1024, 15)
             items = json.loads(raw)
             emotes = _parse_twitch_emotes(items, channel)
         except Exception as exc:
@@ -787,15 +1144,17 @@ class SevenTvEmojisPlugin(BasePlugin):
         return emotes
 
     def _fetch_channels(self, generation, names):
-        if not self._alive or generation != self._generation:
+        if not self._alive or generation != self._catalog_generation:
             return
         collected = {}
         channel_profiles = {}
         errors = []
+        successful_sources = set()
         try:
             global_emotes = self._fetch_twitch_emotes()
             for emote in global_emotes:
                 collected[(emote.code, emote.channel, "Twitch")] = emote
+            successful_sources.add(("Twitch", _TWITCH_GLOBAL))
             icon = next((emote for emote in global_emotes if emote.code == "Kappa"), None)
             channel_profiles[_TWITCH_GLOBAL] = {
                 "display_name": "Twitch", "avatar_url": icon.preview_url if icon else None,
@@ -803,11 +1162,12 @@ class SevenTvEmojisPlugin(BasePlugin):
         except Exception as exc:
             errors.append(str(exc))
         for name in names:
-            if not self._alive or generation != self._generation:
+            if not self._alive or generation != self._catalog_generation:
                 return
             try:
                 for emote in self._fetch_twitch_emotes(name):
                     collected[(emote.code, name, "Twitch")] = emote
+                successful_sources.add(("Twitch", name))
                 channel_profiles[name] = {"display_name": name, "avatar_url": None}
             except Exception as exc:
                 errors.append(str(exc))
@@ -846,11 +1206,12 @@ class SevenTvEmojisPlugin(BasePlugin):
                     }
                 set_id = user["style"]["activeEmoteSet"]["id"] if user and user["style"]["activeEmoteSet"] else None
                 if not set_id:
-                    errors.append(f"{name}: активный набор не найден")
+                    successful_sources.add(("7TV", name))
                     continue
                 page = 1
+                channel_emotes = {}
                 while True:
-                    if not self._alive or generation != self._generation:
+                    if not self._alive or generation != self._catalog_generation:
                         return
                     result = self._gql(_SET_QUERY, {"id": set_id, "page": page})
                     emotes = result["emoteSets"]["emoteSet"]["emotes"]
@@ -860,32 +1221,64 @@ class SevenTvEmojisPlugin(BasePlugin):
                             continue
                         source, preview = _choose_images(item["emote"]["images"])
                         key = (code, name)
-                        if source and key not in collected:
+                        if source and key not in channel_emotes:
                             animation, preview_animation = _choose_animation(
                                 item["emote"]["images"], source
                             )
-                            collected[key] = _Emote(
+                            channel_emotes[key] = _Emote(
                                 name, code, item["emote"]["id"],
                                 source["url"], preview["url"],
                                 animation["url"] if animation else None,
                                 preview_animation["url"] if preview_animation else None,
                                 channel_profiles.get(name, {}).get("avatar_url"),
                                 channel_profiles.get(name, {}).get("display_name", name),
+                                source_width=source["width"], source_height=source["height"],
                             )
                     if page >= int(emotes["pageCount"]):
                         break
                     page += 1
+                collected.update(channel_emotes)
+                successful_sources.add(("7TV", name))
             except Exception as exc:
                 errors.append(f"{name}: {exc}")
-        run_on_ui_thread(lambda: self._finish_channels(generation, collected, errors, channel_profiles))
+        run_on_ui_thread(lambda: self._finish_channels(
+            generation, collected, errors, channel_profiles, successful_sources))
 
-    def _finish_channels(self, generation, collected, errors, channel_profiles=None):
-        if not self._alive or generation != self._generation:
+    def _finish_channels(self, generation, collected, errors, channel_profiles=None, successful_sources=None):
+        if not self._alive or generation != self._catalog_generation:
+            return
+        self._catalog_loading = False
+        self._catalog_errors = list(errors)
+        if successful_sources is not None:
+            names = set(_channels(self._channels_text))
+            retained = {
+                (emote.code, emote.channel, emote.provider): emote
+                for emote in self._emotes.values()
+                if (emote.provider, emote.channel) not in successful_sources
+                and (emote.channel in names or emote.channel == _TWITCH_GLOBAL)
+            }
+            retained.update({(e.code, e.channel, e.provider): e for e in collected.values()})
+            collected = retained
+            merged_profiles = dict(self._channel_profiles)
+            for channel, profile in (channel_profiles or {}).items():
+                if (channel != _TWITCH_GLOBAL and ("7TV", channel) not in successful_sources
+                        and channel in merged_profiles):
+                    profile = {**profile, **merged_profiles[channel]}
+                merged_profiles[channel] = profile
+            channel_profiles = merged_profiles
+        if not collected and errors and self._emotes:
+            # A failed refresh must not erase a usable in-memory catalogue.
+            self._status = "Не удалось обновить каталог. Сохранены загруженные смайлы."
+            self.log("7TV: catalogue refresh failed: " + "; ".join(errors))
+            self.set_setting("_status", self._status, reload_settings=True)
+            self._refresh_emoji_panels()
             return
         self._emotes = collected
         self._emotes_by_code = {}
         for emote in collected.values():
             self._emotes_by_code.setdefault(emote.code, []).append(emote)
+            if emote.source_width > 0 and emote.source_height > 0:
+                self._source_dimensions[emote.emote_id] = (emote.source_width, emote.source_height)
         for choices in self._emotes_by_code.values():
             choices.sort(key=lambda item: (item.channel.casefold(), item.emote_id))
         active_channels = {emote.channel for emote in collected.values()}
@@ -902,16 +1295,62 @@ class SevenTvEmojisPlugin(BasePlugin):
         }
         for channel, old_url in tuple(old_avatar_urls.items()):
             if old_url != self._channel_avatar_urls.get(channel):
-                bitmap = self._channel_avatar_bitmaps.pop(channel, None)
-                if bitmap is not None:
-                    bitmap.recycle()
-        self._status = f"Кодов 7TV/Twitch: {len(self._emotes_by_code)}, вариантов: {len(collected)}"
-        if errors:
-            self._status += "; " + "; ".join(errors[:3])
-        self.log(f"7TV: {self._status}")
+                self._channel_avatar_bitmaps.pop(channel, None)
+        self._status = self._catalog_summary()
+        self._save_catalog()
+        self.log(f"7TV: codes={len(self._emotes_by_code)}; variants={len(collected)}")
+        for error in errors:
+            self.log(f"7TV: catalogue source: {error}")
         self.set_setting("_status", self._status, reload_settings=True)
         self._refresh_editors()
         self._refresh_emoji_panels()
+
+    def _save_catalog(self):
+        path = self._storage / "catalog_v1.json"
+        temp = self._temporary_path(path)
+        try:
+            data = {"emotes": [{slot: getattr(emote, slot) for slot in _Emote.__slots__}
+                               for emote in self._emotes.values()],
+                    "profiles": self._channel_profiles}
+            temp.write_text(json.dumps(data, ensure_ascii=False), "utf-8")
+            os.replace(temp, path)
+        except OSError as exc:
+            self.log(f"7TV: cannot save catalogue: {exc}")
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def _restore_catalog(self):
+        try:
+            path = self._storage / "catalog_v1.json"
+            if path.stat().st_size > 16 * 1024 * 1024:
+                raise ValueError("Cached catalogue is too large")
+            data = json.loads(path.read_text("utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("emotes"), list):
+                raise ValueError("Invalid cached catalogue")
+            names = set(_channels(self._channels_text))
+            collected, by_code = {}, {}
+            for item in data["emotes"]:
+                try:
+                    if (item["channel"] not in names and item["channel"] != _TWITCH_GLOBAL
+                            or item["provider"] not in ("7TV", "Twitch")
+                            or not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", item["emote_id"])
+                            or not item["code"] or any(c.isspace() for c in item["code"])):
+                        continue
+                    emote = _Emote(**{slot: item[slot] for slot in _Emote.__slots__})
+                except (ValueError, KeyError, TypeError):
+                    continue
+                collected[(emote.code, emote.channel, emote.provider)] = emote
+                by_code.setdefault(emote.code, []).append(emote)
+            profiles = data.get("profiles", {})
+            profiles = profiles if isinstance(profiles, dict) else {}
+            active_channels = {emote.channel for emote in collected.values()}
+            self._emotes, self._emotes_by_code = collected, by_code
+            self._channel_profiles = {key: value for key, value in profiles.items()
+                                      if key in active_channels and isinstance(value, dict)}
+            self._channel_avatar_urls = {key: value["avatar_url"]
+                for key, value in self._channel_profiles.items() if value.get("avatar_url")}
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            self.log(f"7TV: catalogue cache unavailable: {exc}")
 
     def _attach_current_chat(self):
         try:
@@ -922,24 +1361,372 @@ class SevenTvEmojisPlugin(BasePlugin):
                     self._attach_editor(view, int(fragment.getCurrentAccount()))
         except Exception:
             pass
+        # Also discover composers which were opened before enabling the plugin.
+        try:
+            activity = get_last_fragment().getParentActivity()
+            self._scan_message_fields(activity.getWindow().getDecorView())
+        except Exception:
+            pass
+
+    @staticmethod
+    def _input_field(owner):
+        for method in ("getEditText", "getMessageEditText", "getEditField"):
+            try:
+                editor = getattr(owner, method)()
+                if editor is not None and hasattr(editor, "addTextChangedListener"):
+                    return editor
+            except Exception:
+                pass
+        for name in ("messageEditText", "editText"):
+            try:
+                editor = getattr(owner, name, None)
+                if editor is None:
+                    editor = get_private_field(owner, name)
+                if editor is not None and hasattr(editor, "addTextChangedListener"):
+                    return editor
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _input_panel(owner):
+        try:
+            return owner.getEmojiView()
+        except Exception:
+            try:
+                return get_private_field(owner, "emojiView")
+            except Exception:
+                return None
+
+    @staticmethod
+    def _input_account(owner):
+        current = owner
+        for _ in range(20):
+            if current is None:
+                break
+            try:
+                account = get_private_field(current, "currentAccount")
+                if account is not None:
+                    return int(account)
+            except Exception:
+                pass
+            try:
+                fragment = get_private_field(current, "parentFragment")
+                if fragment is not None:
+                    return int(fragment.getCurrentAccount())
+            except Exception:
+                pass
+            try:
+                current = current.getParent()
+            except Exception:
+                break
+        return int(UserConfig.selectedAccount)
+
+    @staticmethod
+    def _send_progress_target(owner):
+        def is_view(value):
+            try:
+                return value is not None and hasattr(value, "setEnabled") and hasattr(value, "getParent")
+            except Exception:
+                return False
+
+        def tree_candidate(root):
+            # Only explicit send labels/IDs/classes are eligible. A rightmost
+            # image button can be a camera, attachment or unrelated screen action.
+            stack, visited = [root], 0
+            while stack and visited < 256:
+                view = stack.pop()
+                visited += 1
+                try:
+                    if int(view.getVisibility()) != int(View.VISIBLE):
+                        continue
+                except Exception:
+                    continue
+                labels = []
+                try:
+                    name = str(view.getClass().getName()).lower()
+                    if name.rsplit("$", 1)[-1].rsplit(".", 1)[-1] == "sendbutton":
+                        labels.append("send")
+                except Exception:
+                    pass
+                try:
+                    description = view.getContentDescription()
+                    if description is not None:
+                        labels.append(str(description).casefold())
+                except Exception:
+                    pass
+                try:
+                    view_id = int(view.getId())
+                    if view_id >= 0:
+                        labels.append(str(view.getResources().getResourceEntryName(view_id)).casefold())
+                except Exception:
+                    pass
+                if is_view(view) and any(
+                    re.match(r"^(?:send(?:$|[ _])|отправ)", label) for label in labels
+                ):
+                    return view
+                try:
+                    stack.extend(view.getChildAt(i) for i in range(int(view.getChildCount())))
+                except Exception:
+                    pass
+            return None
+
+        current = owner
+        for _ in range(20):
+            if current is None:
+                break
+            for getter in ("getSendButtonInternal", "getSendButton"):
+                try:
+                    button = getattr(current, getter)()
+                    if is_view(button):
+                        return button
+                except Exception:
+                    pass
+            for name in (
+                "sendButton", "doneButton", "sendButtonView", "sendButtonIcon",
+                "audioVideoSendButton", "sendButtonContainer",
+            ):
+                try:
+                    button = get_private_field(current, name)
+                except Exception:
+                    button = None
+                if is_view(button):
+                    return button
+            button = tree_candidate(current)
+            if button is not None:
+                return button
+            try:
+                current = current.getParent()
+            except Exception:
+                break
+        return None
+
+    def _set_send_progress_overlay(self, button, state, shown):
+        if shown:
+            parent = button.getParent()
+            overlay = parent.getOverlay()
+            spinner = ProgressBar(button.getContext())
+            spinner.setIndeterminate(True)
+            spinner.setClickable(False)
+            spinner.setFocusable(False)
+            width = max(1, int(button.getWidth()))
+            height = max(1, int(button.getHeight()))
+            exact = 0x40000000
+            spinner.measure(width | exact, height | exact)
+            spinner.layout(
+                int(button.getLeft()), int(button.getTop()),
+                int(button.getRight()), int(button.getBottom()),
+            )
+            overlay.add(spinner)
+            state["overlay"] = overlay
+            state["spinner"] = spinner
+            state["visibility"] = int(button.getVisibility())
+            button.setVisibility(View.INVISIBLE)
+            self.log(
+                "7TV: send button uses progress overlay: "
+                + str(button.getClass().getName())
+            )
+            return
+        spinner = state.pop("spinner", None)
+        overlay = state.pop("overlay", None)
+        visibility = state.pop("visibility", None)
+        try:
+            if spinner is not None and overlay is not None:
+                overlay.remove(spinner)
+        finally:
+            if visibility is not None:
+                button.setVisibility(visibility)
+
+    def _apply_send_progress(self, button, shown, enabled=True, state=None):
+        state = state if state is not None else {}
+        if shown and state.get("mode") != "overlay":
+            try:
+                button.setLoading(True, -3.0)
+                state["mode"] = "native"
+            except Exception:
+                state["mode"] = "overlay"
+        if state.get("mode") == "overlay":
+            try:
+                self._set_send_progress_overlay(button, state, bool(shown))
+            except Exception as exc:
+                self.log(f"7TV: send button progress overlay failed: {exc}")
+                if shown:
+                    try:
+                        self._set_send_progress_overlay(button, state, False)
+                    except Exception as restore_error:
+                        self.log(f"7TV: send button overlay cleanup failed: {restore_error}")
+                state["mode"] = "unavailable"
+        elif not shown and state.get("mode") == "native":
+            try:
+                button.setLoading(False, -3.0)
+            except Exception as exc:
+                self.log(f"7TV: send button loading restore failed: {exc}")
+        try:
+            button.setEnabled(bool(enabled))
+        except Exception:
+            pass
+
+    def _show_send_progress(self, owner, token):
+        if owner is None:
+            return
+        button = self._send_progress_target(owner)
+        if button is None:
+            return
+        key = int(System.identityHashCode(button))
+        state = self._send_progress.get(key)
+        if state is None:
+            try:
+                was_enabled = bool(button.isEnabled())
+            except Exception:
+                was_enabled = True
+            state = {"button": button, "enabled": was_enabled, "tokens": set(), "mode": None}
+            self._send_progress[key] = state
+        if token in state["tokens"]:
+            return
+        first = not state["tokens"]
+        state["tokens"].add(token)
+        self._send_progress_tokens.setdefault(token, set()).add(key)
+        if first:
+            try:
+                self._apply_send_progress(button, True, False, state)
+            except Exception as exc:
+                self.log(f"7TV: send button loading unavailable: {exc}")
+
+    def _release_send_progress(self, token):
+        for key in self._send_progress_tokens.pop(token, set()):
+            state = self._send_progress.get(key)
+            if state is None:
+                continue
+            state["tokens"].discard(token)
+            if state["tokens"]:
+                continue
+            self._send_progress.pop(key, None)
+            try:
+                self._apply_send_progress(
+                    state["button"], False, state["enabled"], state
+                )
+            except Exception as exc:
+                self.log(f"7TV: send button restore failed: {exc}")
+
+    def _clear_send_progress(self):
+        for state in tuple(self._send_progress.values()):
+            try:
+                self._apply_send_progress(
+                    state["button"], False, state["enabled"], state
+                )
+            except Exception as exc:
+                self.log(f"7TV: send button restore failed: {exc}")
+        self._send_progress.clear()
+        self._send_progress_tokens.clear()
+
+    def _matching_composer_owners(self, account, texts):
+        wanted = {str(text) for text in texts if text is not None}
+        if not wanted:
+            return []
+        owners, seen = [], set()
+        for watcher in tuple(self._editors.values()):
+            try:
+                if int(watcher.account) != int(account):
+                    continue
+                editor = watcher.editor_ref.get()
+                if editor is None or str(editor.getText()) not in wanted:
+                    continue
+                reference = getattr(watcher, "owner_ref", None)
+                owner = reference.get() if reference is not None else None
+                if owner is None:
+                    owner = editor
+                key = int(System.identityHashCode(owner))
+                if key not in seen:
+                    seen.add(key)
+                    owners.append(owner)
+            except Exception:
+                continue
+        return owners
+
+    def _setup_message_fields(self):
+        # PhotoViewerCaptionEnterView is optional and absent in some exteraGram builds.
+        # Caption editors are also discovered through the generic TextView hooks below.
+        for name in ("EditTextEmoji", "ChatActivityEnterView"):
+            clazz = find_class("org.telegram.ui.Components." + name)
+            if clazz is None:
+                continue
+            self.hook_all_constructors(clazz, _MessageFieldHook(self))
+            for method in ("createEmojiView", "showPopup", "onAttachedToWindow", "setAccount"):
+                self.hook_all_methods(clazz, method, _MessageFieldHook(self))
+        # Hook the inherited lifecycle method itself: anonymous caption subclasses
+        # often override constructors and attach methods, but call their superclass.
+        clazz = find_class("android.widget.TextView")
+        if clazz is not None:
+            self.hook_all_methods(clazz, "onAttachedToWindow", _MessageFieldHook(self, True))
+            self.hook_all_methods(clazz, "onFocusChanged", _MessageFieldHook(self, True))
+
+    def _attach_message_field(self, editor):
+        try:
+            if not self._alive:
+                return
+            clazz = editor.getClass()
+            caption = False
+            while clazz is not None:
+                if str(clazz.getName()) == "org.telegram.ui.Components.EditTextCaption":
+                    caption = True
+                    break
+                clazz = clazz.getSuperclass()
+            if not caption:
+                return
+            parent = editor.getParent()
+            for _ in range(16):
+                if parent is None:
+                    break
+                field = self._input_field(parent)
+                if field is not None and int(System.identityHashCode(field)) == int(System.identityHashCode(editor)):
+                    self._attach_editor(parent, self._input_account(parent))
+                    return
+                parent = parent.getParent()
+            # A standalone EditTextCaption is still a rich message/caption input.
+            watcher = self._register_editor(editor, self._input_account(editor))
+            watcher.owner_ref = WeakReference(editor)
+        except Exception as exc:
+            self.log(f"7TV: message field attach failed: {exc}")
+
+    def _scan_message_fields(self, view):
+        self._attach_message_field(view)
+        try:
+            for index in range(int(view.getChildCount())):
+                self._scan_message_fields(view.getChildAt(index))
+        except Exception:
+            pass
+
+    def _register_editor(self, editor, account):
+        key = int(System.identityHashCode(editor))
+        watcher = self._editors.get(key)
+        if watcher is not None and watcher.editor_ref.get() is not None:
+            if watcher.account != int(account):
+                watcher.account = int(account)
+                watcher.choices.clear()
+                controller = MediaDataController.getInstance(account)
+                self._media_accounts[int(System.identityHashCode(controller))] = int(account)
+                self._decorate(watcher, editor.getText())
+            return watcher
+        controller = MediaDataController.getInstance(account)
+        self._media_accounts[int(System.identityHashCode(controller))] = int(account)
+        watcher = _ComposerWatcher.new_instance(init_args=[self, editor, account])
+        watcher.owner_ref = None
+        watcher.preparing = set()
+        editor.addTextChangedListener(watcher.java)
+        self._editors[key] = watcher
+        self._decorate(watcher, editor.getText())
+        return watcher
 
     def _attach_editor(self, enter_view, account):
         if not self._alive or enter_view is None:
             return
         try:
-            controller = MediaDataController.getInstance(account)
-            self._media_accounts[int(System.identityHashCode(controller))] = int(account)
-            editor = enter_view.messageEditText
+            editor = self._input_field(enter_view)
             if editor is None:
                 return
-            key = int(System.identityHashCode(editor))
-            if key in self._editors and self._editors[key].editor_ref.get() is not None:
-                return
-            watcher = _ComposerWatcher.new_instance(init_args=[self, editor, account])
-            editor.addTextChangedListener(watcher.java)
-            self._editors[key] = watcher
-            self._decorate(watcher, editor.getText())
-            panel = enter_view.getEmojiView()
+            watcher = self._register_editor(editor, account)
+            watcher.owner_ref = WeakReference(enter_view)
+            panel = self._input_panel(enter_view)
             if panel is not None:
                 self._attach_emoji_panel(panel, enter_view)
         except Exception as exc:
@@ -959,6 +1746,87 @@ class SevenTvEmojisPlugin(BasePlugin):
         watcher.peers.clear()
         watcher.animated = False
 
+    def _remember_choices(self, text, account):
+        choices = {}
+        try:
+            for marker in text.getSpans(0, int(text.length()), Annotation):
+                emote = self._markers.get(int(System.identityHashCode(marker)))
+                if emote is not None:
+                    choices[(int(text.getSpanStart(marker)), int(text.getSpanEnd(marker)))] = emote
+        except Exception:
+            return
+        if choices:
+            if not hasattr(self, "_wire_choices"):
+                self._wire_choices = {}
+            if len(self._wire_choices) >= 128:
+                self._wire_choices.pop(next(iter(self._wire_choices)))
+            self._wire_choices[(int(account), str(text))] = choices
+
+    def _prepare_field_emotes(self, watcher, editable):
+        # Captions may be copied to plain Strings before getEntities is called.
+        # Prepare their documents while typing, without changing the draft code.
+        reference = getattr(watcher, "owner_ref", None)
+        owner = reference.get() if reference is not None else None
+        if owner is not None and hasattr(owner, "hasAudioToSend"):
+            return  # The chat already has a guarded, explicit send action.
+        preparing = getattr(watcher, "preparing", None)
+        if preparing is None:
+            watcher.preparing = preparing = set()
+        for _, _, emote in self._matches(str(editable), watcher.choices):
+            if emote.emote_id in preparing or self._cached_tiles(watcher.account, emote.emote_id):
+                continue
+            preparing.add(emote.emote_id)
+            def ready(error, emote_id=emote.emote_id, account=watcher.account):
+                preparing.discard(emote_id)
+                if not self._alive or watcher.account != account:
+                    return
+                if error:
+                    self.log(f"7TV: caption preparation failed: {error}")
+            self._ensure_uploaded(watcher.account, emote, ready)
+
+    def _capture_emote_backspace(self, watcher, text, start, count, after):
+        watcher.pending_literal = None
+        editor = watcher.editor_ref.get()
+        if after or count <= 0 or editor is None:
+            return
+        cursor = int(editor.getSelectionStart())
+        if cursor != int(editor.getSelectionEnd()) or cursor != start + count:
+            return  # Selection deletion and forward-delete keep their normal meaning.
+        for marker in watcher.spans:
+            emote = self._markers.get(int(System.identityHashCode(marker)))
+            if not emote:
+                continue
+            first, last = int(text.getSpanStart(marker)), int(text.getSpanEnd(marker))
+            if first < 0 or last != cursor or start < first:
+                continue
+            has_preview = any(
+                int(System.identityHashCode(span)) in self._visuals
+                and int(text.getSpanStart(span)) == first and int(text.getSpanEnd(span)) == last
+                for span in watcher.spans
+            )
+            if has_preview and str(text.subSequence(first, last)) == emote.code:
+                watcher.pending_literal = first, last - count, emote.code
+                return
+
+    def _restore_emote_code(self, watcher, editable):
+        pending = getattr(watcher, "pending_literal", None)
+        watcher.pending_literal = None
+        if pending is None:
+            return
+        first, remaining_end, code = pending
+        watcher.busy = True
+        try:
+            # Replace afterTextChanged, never from the before/on callbacks.
+            editable.replace(first, remaining_end, code)
+            end = first + _utf16_offsets(code)[-1]
+            self._shift_composer_choices(watcher, first, remaining_end - first, end - first)
+            watcher.choices[(first, end)] = False  # Explicit plain-text token.
+            editor = watcher.editor_ref.get()
+            if editor is not None:
+                editor.setSelection(end)
+        finally:
+            watcher.busy = False
+
     def _matches(self, plain, choices=None):
         offsets = _utf16_offsets(plain)
         for match in _WORD_RE.finditer(plain):
@@ -968,10 +1836,22 @@ class SevenTvEmojisPlugin(BasePlugin):
                 continue
             span = (offsets[match.start()], offsets[match.end()])
             emote = choices.get(span) if choices is not None else None
+            if emote is False:
+                continue  # Backspace restored this token as ordinary text.
             if emote not in candidates:
+                # Catalogue refresh creates new objects. Preserve a user's
+                # selected variant by stable identity, not Python object identity.
+                selected = emote
+                emote = next((item for item in candidates if selected is not None
+                              and (item.emote_id, item.channel, item.provider) ==
+                              (selected.emote_id, selected.channel, selected.provider)), None)
                 if choices is not None:
-                    choices.pop(span, None)
-                emote = candidates[0]
+                    if emote is None:
+                        choices.pop(span, None)
+                    else:
+                        choices[span] = emote
+                if emote is None:
+                    emote = candidates[0]
             yield match.start(), match.end(), emote
 
     @staticmethod
@@ -1049,6 +1929,119 @@ class SevenTvEmojisPlugin(BasePlugin):
             except Exception:
                 pass
         self._clear_composer_suggestion_records(watcher)
+        watcher.suggestion_signature = None
+        watcher.suggestion_colors = None
+
+    @staticmethod
+    def _style_composer_suggestion(record, colors):
+        _panel, foreground, muted, accent = colors
+        chip, code, source, thumb = (
+            record[name].get() for name in ("chip_ref", "code_ref", "source_ref", "thumb_ref")
+        )
+        if chip is None:
+            return
+        selected = record["selected"]
+        chip.setSelected(selected)
+        chip.setBackground(RippleDrawable(
+            ColorStateList.valueOf((int(accent) & 0x00FFFFFF) | 0x26000000),
+            _rounded_background(
+                _surface_color(accent if selected else foreground), 12,
+                accent if selected else None,
+            ),
+            _rounded_background(-1, 12),
+        ))
+        code.setTextColor(accent if selected else foreground)
+        source.setTextColor(muted)
+        thumb.setTextColor(muted)
+
+    def _bind_composer_suggestion_preview(self, record):
+        """Replace only the thumbnail, retaining the cards and scroll position."""
+        thumb = record["thumb_ref"].get()
+        if thumb is None:
+            return
+        emote = record["emote"]
+        preview = self._previews.get(emote.emote_id)
+        if preview is None:
+            thumb.setText("↻" if emote.emote_id in getattr(self, "_preview_errors", set()) else "…")
+            self._load_preview(emote)
+            return
+        if record.get("preview") is preview:
+            return
+        # Detach the old span before releasing its private animation surface.
+        thumb.setText("")
+        old_peer = record.get("peer")
+        if old_peer is not None:
+            old_peer.bitmap.recycle()
+            record["peer"] = None
+        animated = bool(emote.preview_animation_url)
+        width, height = (
+            (int(preview.width()), int(preview.height())) if animated
+            else (int(preview.getWidth()), int(preview.getHeight()))
+        )
+        scale = AndroidUtilities.dp(36) / max(1, width, height)
+        width, height = max(1, round(width * scale)), max(1, round(height * scale))
+        content = SpannableString(" ")
+        if animated:
+            peer = _AnimatedPreviewSpan.new_instance(init_args=[preview, width, height])
+            record["peer"] = peer
+            span = peer.java
+        else:
+            drawable = BitmapDrawable(thumb.getResources(), preview)
+            drawable.setBounds(0, 0, width, height)
+            span = ImageSpan(drawable, ImageSpan.ALIGN_BOTTOM)
+        content.setSpan(span, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        thumb.setText(content)
+        record["preview"] = preview
+
+    def _create_composer_suggestion(self, watcher, emote, start, end, colors):
+        context, dp = watcher.editor_ref.get().getContext(), AndroidUtilities.dp
+        chip = LinearLayout(context)
+        chip.setOrientation(LinearLayout.HORIZONTAL)
+        chip.setGravity(Gravity.CENTER_VERTICAL)
+        chip.setPadding(dp(8), 0, dp(10), 0)
+        chip.setFocusable(True)
+        chip.setContentDescription(f"{emote.code}, {_emote_source(emote)}")
+        chip.setOnClickListener(_ComposerSuggestionClick(self, watcher, emote, start, end))
+        thumb = TextView(context)
+        thumb.setGravity(Gravity.CENTER)
+        thumb.setTextSize(22.0)
+        thumb.setIncludeFontPadding(False)
+        chip.addView(thumb, LinearLayout.LayoutParams(dp(44), dp(44)))
+        labels = LinearLayout(context)
+        labels.setOrientation(LinearLayout.VERTICAL)
+        labels.setGravity(Gravity.CENTER_VERTICAL)
+        labels.setPadding(dp(6), 0, 0, 0)
+        code = TextView(context)
+        code.setText(emote.code)
+        code.setTextSize(14.0)
+        code.setTypeface(None, 1)
+        code.setIncludeFontPadding(False)
+        code.setSingleLine(True)
+        code.setEllipsize(TextUtils.TruncateAt.END)
+        labels.addView(code, LinearLayout.LayoutParams(-1, -2))
+        source = TextView(context)
+        source.setText(_emote_source(emote))
+        source.setTextSize(11.0)
+        source.setIncludeFontPadding(False)
+        source.setSingleLine(True)
+        source.setEllipsize(TextUtils.TruncateAt.END)
+        source.setPadding(0, dp(4), 0, 0)
+        labels.addView(source, LinearLayout.LayoutParams(-1, -2))
+        chip.addView(labels, LinearLayout.LayoutParams(0, -2, 1.0))
+        choice = watcher.choices.get((start, end))
+        record = {
+            "emote": emote, "thumb_ref": WeakReference(thumb), "peer": None,
+            "chip_ref": WeakReference(chip), "code_ref": WeakReference(code),
+            "source_ref": WeakReference(source),
+            "selected": bool(choice) and (
+                choice.emote_id, choice.channel, choice.provider,
+            ) == (emote.emote_id, emote.channel, emote.provider),
+        }
+        self._style_composer_suggestion(record, colors)
+        params = LinearLayout.LayoutParams(dp(168), dp(60))
+        params.setMargins(dp(3), 0, dp(3), 0)
+        watcher.suggestion_row.addView(chip, params)
+        return record
 
     def _update_composer_suggestions(self, watcher, editable):
         if not self._alive or not self._enabled or not self._premium(watcher.account):
@@ -1064,102 +2057,61 @@ class SevenTvEmojisPlugin(BasePlugin):
             self._hide_composer_suggestions(watcher)
             return
         editor = watcher.editor_ref.get()
-        height = AndroidUtilities.dp(64)
+        dp = AndroidUtilities.dp
+        height = dp(84)
+        colors = tuple(Theme.getColor(key) for key in (
+            Theme.key_chat_messagePanelBackground, Theme.key_chat_messagePanelText,
+            Theme.key_chat_messagePanelHint, Theme.key_windowBackgroundWhiteBlueText,
+        ))
         if watcher.suggestion_popup is None:
+            root = FrameLayout(editor.getContext())
+            root.setPadding(dp(8), dp(4), dp(8), dp(8))
+            root.setClipChildren(False)
+            root.setClipToPadding(False)
             scroll = HorizontalScrollView(editor.getContext())
             scroll.setHorizontalScrollBarEnabled(False)
-            scroll.setBackgroundColor(Theme.getColor(Theme.key_chat_messagePanelBackground))
+            scroll.setHorizontalFadingEdgeEnabled(True)
+            scroll.setFadingEdgeLength(dp(12))
+            scroll.setClipToOutline(True)
+            scroll.setElevation(float(dp(4)))
             row = LinearLayout(editor.getContext())
             row.setOrientation(LinearLayout.HORIZONTAL)
-            scroll.addView(row, jclass("android.widget.FrameLayout$LayoutParams")(-2, -1))
-            popup = PopupWindow(
-                scroll, -1, height, False,
-            )
+            row.setGravity(Gravity.CENTER_VERTICAL)
+            row.setPadding(dp(3), dp(6), dp(3), dp(6))
+            scroll.addView(row, FrameLayout.LayoutParams(-2, -1))
+            root.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+            popup = PopupWindow(root, -1, height, False)
             popup.setFocusable(False)
             popup.setTouchable(True)
             popup.setOutsideTouchable(True)
-            popup.setBackgroundDrawable(ColorDrawable(
-                Theme.getColor(Theme.key_chat_messagePanelBackground)
-            ))
-            popup.setElevation(AndroidUtilities.dp(4))
+            popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NEEDED)
+            popup.setBackgroundDrawable(ColorDrawable(0))
             watcher.suggestion_popup = popup
+            watcher.suggestion_scroll = scroll
             watcher.suggestion_row = row
-        row = watcher.suggestion_row
-        self._clear_composer_suggestion_records(watcher)
-        row.removeAllViews()
-        code_start = start
-        code_end = end
-        for emote in candidates:
-            chip = LinearLayout(editor.getContext())
-            chip.setOrientation(LinearLayout.HORIZONTAL)
-            chip.setGravity(Gravity.CENTER_VERTICAL)
-            chip.setPadding(AndroidUtilities.dp(6), 0, AndroidUtilities.dp(8), 0)
-            chip.setContentDescription(
-                f"{emote.code}, {_emote_source(emote)}"
-            )
-            chip.setOnClickListener(_ComposerSuggestionClick(
-                self, watcher, emote, code_start, code_end
-            ))
-            thumb = TextView(editor.getContext())
-            thumb.setGravity(Gravity.CENTER)
-            thumb.setTextSize(22.0)
-            thumb.setLayoutParams(LinearLayout.LayoutParams(
-                AndroidUtilities.dp(40), AndroidUtilities.dp(48)
-            ))
-            preview = self._previews.get(emote.emote_id)
-            record = {"thumb_ref": WeakReference(thumb), "peer": None}
-            watcher.suggestion_records.append(record)
-            if preview is None:
-                thumb.setText("…")
-                self._load_preview(emote)
-            elif emote.preview_animation_url:
-                peer = _AnimatedPreviewSpan.new_instance(init_args=[
-                    preview, AndroidUtilities.dp(34), AndroidUtilities.dp(34),
-                ])
-                record["peer"] = peer
-                content = SpannableString(" ")
-                content.setSpan(
-                    peer.java, 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                )
-                thumb.setText(content)
-            else:
-                width, image_height = int(preview.getWidth()), int(preview.getHeight())
-                scale = min(
-                    AndroidUtilities.dp(34) / max(1, width),
-                    AndroidUtilities.dp(34) / max(1, image_height),
-                )
-                drawable = BitmapDrawable(thumb.getResources(), preview)
-                drawable.setBounds(
-                    0, 0, max(1, round(width * scale)),
-                    max(1, round(image_height * scale)),
-                )
-                content = SpannableString(" ")
-                content.setSpan(
-                    ImageSpan(drawable, ImageSpan.ALIGN_BOTTOM),
-                    0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                )
-                thumb.setText(content)
-            chip.addView(thumb)
-            labels = LinearLayout(editor.getContext())
-            labels.setOrientation(LinearLayout.VERTICAL)
-            code = TextView(editor.getContext())
-            code.setText(emote.code)
-            code.setTextSize(12.0)
-            code.setSingleLine(True)
-            code.setEllipsize(TextUtils.TruncateAt.END)
-            code.setTextColor(Theme.getColor(Theme.key_chat_messagePanelText))
-            labels.addView(code, LinearLayout.LayoutParams(-2, AndroidUtilities.dp(22)))
-            source = TextView(editor.getContext())
-            source.setText(_emote_source(emote))
-            source.setTextSize(10.0)
-            source.setSingleLine(True)
-            source.setEllipsize(TextUtils.TruncateAt.END)
-            source.setTextColor(Theme.getColor(Theme.key_chat_messagePanelHint))
-            labels.addView(source, LinearLayout.LayoutParams(-2, AndroidUtilities.dp(18)))
-            chip.addView(labels, LinearLayout.LayoutParams(
-                AndroidUtilities.dp(84), AndroidUtilities.dp(48)
-            ))
-            row.addView(chip, LinearLayout.LayoutParams(-2, height))
+        choice = watcher.choices.get((start, end))
+        signature = (
+            start, end,
+            tuple((emote.emote_id, emote.channel, emote.provider, emote.code,
+                   emote.preview_animation_url) for emote in candidates),
+            (choice.emote_id, choice.channel, choice.provider) if choice else None,
+        )
+        if watcher.suggestion_signature != signature:
+            watcher.suggestion_row.removeAllViews()
+            self._clear_composer_suggestion_records(watcher)
+            watcher.suggestion_records = [
+                self._create_composer_suggestion(watcher, emote, start, end, colors)
+                for emote in candidates
+            ]
+            watcher.suggestion_signature = signature
+            watcher.suggestion_scroll.scrollTo(0, 0)
+        if watcher.suggestion_colors != colors:
+            watcher.suggestion_scroll.setBackground(_rounded_background(colors[0], 18))
+            for record in watcher.suggestion_records:
+                self._style_composer_suggestion(record, colors)
+            watcher.suggestion_colors = colors
+        for record in watcher.suggestion_records:
+            self._bind_composer_suggestion_preview(record)
         if any(record.get("peer") is not None for record in watcher.suggestion_records):
             if not self._animation_scheduled:
                 self._animation_scheduled = True
@@ -1179,6 +2131,7 @@ class SevenTvEmojisPlugin(BasePlugin):
         if start < 0 or end <= start or end > int(text.length()):
             self._hide_composer_suggestions(watcher)
             return
+        self._retry_failed_preview(emote)
         self._insert_composer_emote(watcher, editor, start, end, emote)
 
     def _insert_composer_emote(self, watcher, editor, start, end, emote):
@@ -1220,6 +2173,13 @@ class SevenTvEmojisPlugin(BasePlugin):
             if editor is None:
                 return
             plain = str(editable)
+            self._prepare_field_emotes(watcher, editable)
+            for (first, last), choice in watcher.choices.items():
+                if choice is False and 0 <= first < last <= int(editable.length()):
+                    literal = Annotation("seven_tv_literal", str(editable.subSequence(first, last)))
+                    editable.setSpan(literal, first, last, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    watcher.spans.append(literal)
+                    self._markers[int(System.identityHashCode(literal))] = False
             offsets = _utf16_offsets(plain)
             for start, end, emote in self._matches(plain, watcher.choices):
                 first, last = offsets[start], offsets[end]
@@ -1246,6 +2206,7 @@ class SevenTvEmojisPlugin(BasePlugin):
                 editable.setSpan(image_span, first, last, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 watcher.spans.append(image_span)
                 self._visuals[int(System.identityHashCode(image_span))] = image_span
+            self._remember_choices(editable, watcher.account)
             if watcher.animated and not self._animation_scheduled:
                 self._animation_scheduled = True
                 run_on_ui_thread(self._animation_tick, 33)
@@ -1259,12 +2220,20 @@ class SevenTvEmojisPlugin(BasePlugin):
                 self._hide_composer_suggestions(watcher)
                 self.log(f"7TV: emote suggestions failed: {exc}")
 
+    def _retry_failed_preview(self, emote):
+        if emote.emote_id in getattr(self, "_preview_errors", set()):
+            self._preview_errors.discard(emote.emote_id)
+            self._load_preview(emote)
+
     def _load_preview(self, emote):
-        if emote.emote_id in self._loading_previews:
+        if (not self._alive or emote.emote_id in self._loading_previews
+                or emote.emote_id in getattr(self, "_preview_errors", set())):
             return
         self._loading_previews.add(emote.emote_id)
 
         def worker():
+            if not self._alive:
+                return
             bitmap = None
             try:
                 extension = "gif" if emote.preview_animation_url else "png"
@@ -1282,7 +2251,7 @@ class SevenTvEmojisPlugin(BasePlugin):
                 self.log(f"7TV: preview download failed: {exc}")
             run_on_ui_thread(lambda: self._preview_ready(emote.emote_id, bitmap))
 
-        run_on_queue(worker)
+        self._submit_network(worker)
 
     def _animation_tick(self):
         self._animation_scheduled = False
@@ -1299,6 +2268,12 @@ class SevenTvEmojisPlugin(BasePlugin):
                 if record.get("peer") is not None and thumb is not None and thumb.isShown():
                     thumb.invalidate()
                     active = True
+        session = getattr(self, "_picker_preview", None)
+        if session is not None and session.get("record", {}).get("peer") is not None:
+            thumb = session["record"]["thumb_ref"].get()
+            if thumb is not None and thumb.isShown():
+                thumb.invalidate()
+                active = True
         for state in tuple(self._panels.values()):
             for record in tuple(state["cells"].values()):
                 thumb = record["thumb_ref"].get()
@@ -1313,8 +2288,23 @@ class SevenTvEmojisPlugin(BasePlugin):
         self._loading_previews.discard(emote_id)
         if not self._alive:
             return
+        if not hasattr(self, "_preview_errors"):
+            self._preview_errors = set()
+        if bitmap is None:
+            self._preview_errors.add(emote_id)
+            self._refresh_editors()
+            self._refresh_picker_previews(emote_id)
+            return
+        self._preview_errors.discard(emote_id)
         if bitmap is not None:
             self._previews[emote_id] = bitmap
+            if emote_id not in self._source_dimensions:
+                self._near_square_emote(emote_id)
+                if emote_id not in self._source_dimensions:
+                    try:
+                        self._source_dimensions[emote_id] = (int(bitmap.width()), int(bitmap.height()))
+                    except Exception:
+                        self._source_dimensions[emote_id] = (int(bitmap.getWidth()), int(bitmap.getHeight()))
             self._refresh_editors()
             self._refresh_picker_previews(emote_id)
 
@@ -1391,45 +2381,92 @@ class SevenTvEmojisPlugin(BasePlugin):
         owner = state["owner_ref"].get()
         return (
             self._alive and owner is not None and self._premium(state["account"])
-            and int(state["native_count"]) == 3
+            and (int(state["native_count"]) == 3
+                 or state.get("generic_input") and 1 <= int(state["native_count"]) <= 3)
         )
+
+    @staticmethod
+    def _picker_position(state):
+        return int(state["native_count"]) if state.get("generic_input") else 3
+
+    def _external_picker_tab_count(self, state, tabs):
+        """Count other plugin pages while excluding this plugin's native page."""
+        own = state.get("native_tab_ref")
+        own = own.get() if own is not None else None
+        own_key = int(System.identityHashCode(own)) if own is not None else 0
+        count = 0
+        for index in range(int(tabs.size())):
+            tab = tabs.get(index)
+            if own_key and int(System.identityHashCode(tab)) == own_key:
+                continue
+            try:
+                tab_type = get_private_field(tab, "type")
+            except Exception:
+                # The Android build stores Tab objects here; tolerate simpler
+                # test doubles and third-party list placeholders as well.
+                continue
+            if tab_type is not None and int(tab_type) >= 3:
+                count += 1
+        return count
+
+    def _expected_picker_tab_count(self, state):
+        owner = state["owner_ref"].get()
+        tabs = get_private_field(owner, "currentTabs") if owner is not None else None
+        external = self._external_picker_tab_count(state, tabs) if tabs is not None else 0
+        return self._picker_position(state) + 1 + external
 
     def _attach_emoji_panel(self, owner, enter_view=None):
         if not self._alive or owner is None:
             return
         key = int(System.identityHashCode(owner))
         if key in self._panels:
+            if enter_view is not None:
+                self._panels[key]["account"] = self._input_account(enter_view)
             self._refresh_emoji_panel(owner)
             return
         try:
             if enter_view is None:
-                fragment = get_private_field(owner, "fragment")
-                if fragment is None:
-                    return  # The constructor may run before chat association.
-                enter_view = fragment.getChatActivityEnterView()
+                for watcher in self._editors.values():
+                    reference = getattr(watcher, "owner_ref", None)
+                    candidate = reference.get() if reference is not None else None
+                    panel = self._input_panel(candidate) if candidate is not None else None
+                    if panel is not None and int(System.identityHashCode(panel)) == key:
+                        enter_view = candidate
+                        break
+                if enter_view is None:
+                    fragment = get_private_field(owner, "fragment")
+                    if fragment is None:
+                        return
+                    enter_view = fragment.getChatActivityEnterView()
             if enter_view is None:
                 return
-            assigned_panel = enter_view.getEmojiView()
+            assigned_panel = self._input_panel(enter_view)
             if assigned_panel is None or int(System.identityHashCode(assigned_panel)) != key:
                 return  # Wait until createEmojiView has assigned the finished panel.
             pager = get_private_field(owner, "pager")
             strip = get_private_field(owner, "typeTabs")
             adapter = pager.getAdapter() if pager is not None else None
-            if enter_view is None or pager is None or strip is None or adapter is None:
+            if enter_view is None or pager is None or adapter is None:
                 self._picker_notice("Панель ещё создаётся: нет pager, вкладок или адаптера")
                 return
-            account = get_private_field(enter_view, "currentAccount")
-            if account is None:
-                account = enter_view.getParentFragment().getCurrentAccount()
+            account = self._input_account(enter_view)
             native_count = int(adapter.getCount())
-            self._hook_picker_adapter(adapter)
             state = {
                 "owner_ref": WeakReference(owner), "enter_ref": WeakReference(enter_view),
                 "adapter_ref": WeakReference(adapter), "account": int(account),
                 "pager_ref": WeakReference(pager), "strip_ref": WeakReference(strip),
                 "native_count": native_count,
+                "generic_input": True,
                 "query": "", "items": [], "cells": {},
             }
+            if strip is None and state["generic_input"]:
+                state["compact_panel"] = True
+                self._panels[key] = state
+                self._refresh_compact_panel(state)
+                return
+            if strip is None:
+                return
+            self._hook_picker_adapter(adapter)
             self._panels[key] = state
             self._panels_by_adapter[int(System.identityHashCode(adapter))] = state
             self._refresh_emoji_panel(owner)
@@ -1452,10 +2489,17 @@ class SevenTvEmojisPlugin(BasePlugin):
         state = self._panels.get(int(System.identityHashCode(owner)))
         if state is None:
             return
+        if state.get("compact_panel"):
+            self._refresh_compact_panel(state)
+            return
         try:
             tabs = get_private_field(owner, "currentTabs")
             if tabs is not None:
-                state["native_count"] = int(tabs.size()) - int(self._native_picker_tab_present(state, tabs))
+                state["native_count"] = (
+                    int(tabs.size())
+                    - int(self._native_picker_tab_present(state, tabs))
+                    - self._external_picker_tab_count(state, tabs)
+                )
             self._refresh_picker_content(state)
             pager = self._panel_view(state, "pager")
             adapter = state["adapter_ref"].get()
@@ -1469,13 +2513,19 @@ class SevenTvEmojisPlugin(BasePlugin):
                 # The engine may already have removed the position hook when
                 # this UI cleanup runs. Reset the pager to drop its fourth item.
                 pager.setAdapter(adapter)
-            if not self._panel_available(state) and previous_page == 3:
+            if not self._panel_available(state) and previous_page == self._picker_position(state):
                 pager.setCurrentItem(0, False)
             count = int(adapter.getCount())
             strip = self._panel_view(state, "strip")
             strip.setViewPager(pager)
             visible_count = get_private_field(strip, "tabCount")
-            if self._panel_available(state) and count != 4 and (visible_count is None or int(visible_count) != 4):
+            expected_count = self._expected_picker_tab_count(state)
+            missing_native_page = (
+                tabs is not None
+                and self._external_picker_tab_count(state, tabs) > 0
+                and not self._native_picker_tab_present(state, tabs)
+            )
+            if self._panel_available(state) and (missing_native_page or count != expected_count and (visible_count is None or int(visible_count) != expected_count)):
                 # Some ART/JNI paths bypass a registered method hook. Add a real
                 # native Tab so even an unhooked getCount reads four items.
                 self._add_native_picker_tab(state)
@@ -1483,22 +2533,22 @@ class SevenTvEmojisPlugin(BasePlugin):
                 strip.setViewPager(pager)
                 count = int(adapter.getCount())
                 visible_count = get_private_field(strip, "tabCount")
-            if self._panel_available(state) and (count == 4 or visible_count is not None and int(visible_count) == 4):
-                tab = strip.getTab(3)
+            if self._panel_available(state) and (count == expected_count or visible_count is not None and int(visible_count) == expected_count):
+                tab = strip.getTab(self._picker_position(state))
                 if isinstance(tab, TextView):
                     tab.setText("7TV")
                 if tab is not None:
                     tab.setContentDescription("7TV")
-            if self._panel_available(state) and visible_count is not None and int(visible_count) == 4:
-                self._picker_notice("Подключена: 4 вкладки")
-            elif self._panel_available(state) and count != 4:
+            if self._panel_available(state) and visible_count is not None and int(visible_count) == expected_count:
+                self._picker_notice(f"Подключена: {expected_count} вкладки")
+            elif self._panel_available(state) and count != expected_count:
                 hits = state.get("count_hook_hits", 0)
-                self._picker_notice(f"Ошибка подключения: адаптер вернул {count} вместо 4 вкладок; вызовов хука: {hits}")
-            elif self._panel_available(state) and visible_count is not None and int(visible_count) != 4:
-                self._picker_notice(f"Адаптер: 4; панель показала {int(visible_count)} вкладки")
+                self._picker_notice(f"Ошибка подключения: адаптер вернул {count} вместо {expected_count} вкладок; вызовов хука: {hits}")
+            elif self._panel_available(state) and visible_count is not None and int(visible_count) != expected_count:
+                self._picker_notice(f"Адаптер: {expected_count}; панель показала {int(visible_count)} вкладки")
             elif self._panel_available(state):
-                self._picker_notice("Подключена: 4 вкладки" if visible_count is not None
-                                    else "Адаптер: 4; число вкладок панели недоступно")
+                self._picker_notice(f"Подключена: {expected_count} вкладки" if visible_count is not None
+                                    else f"Адаптер: {expected_count}; число вкладок панели недоступно")
             elif not self._enabled:
                 self._picker_notice("Скрыта: плагин выключен")
             elif not self._premium(state["account"]):
@@ -1507,6 +2557,53 @@ class SevenTvEmojisPlugin(BasePlugin):
                 self._picker_notice(f"Штатных страниц: {state['native_count']}")
         except Exception as exc:
             self._picker_notice(f"Не удалось обновить вкладку: {exc}")
+
+    def _refresh_compact_panel(self, state):
+        owner = state["owner_ref"].get()
+        if owner is None:
+            return
+        available = self._panel_available(state)
+        switch = self._panel_view(state, "compact_switch")
+        root = self._panel_view(state, "root")
+        if not self._alive:
+            for view in (root, switch):
+                if view is not None and view.getParent() is not None:
+                    view.getParent().removeView(view)
+            self._close_picker_search(state, notify=True)
+            return
+        if available and switch is None:
+            # Caption panels have no native tab strip. Add two small selectors
+            # beside the existing backspace button, without changing EmojiView's
+            # one-page adapter or its hard-coded sticker/GIF page indices.
+            root = self._ensure_picker_page(state)
+            owner.addView(root, FrameLayout.LayoutParams(-1, -1))
+            root_params = root.getLayoutParams()
+            root_params.bottomMargin = AndroidUtilities.dp(40)
+            root.setLayoutParams(root_params)
+            switch = LinearLayout(owner.getContext())
+            switch.setOrientation(LinearLayout.HORIZONTAL)
+            switch.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite))
+            listeners = []
+            for title, show in (("Эмодзи", False), ("7TV", True)):
+                label = TextView(owner.getContext())
+                label.setText(title)
+                label.setGravity(Gravity.CENTER)
+                label.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
+                listener = _CompactPickerClick(self, state, show)
+                listeners.append(listener)
+                label.setOnClickListener(listener)
+                switch.addView(label, LinearLayout.LayoutParams(AndroidUtilities.dp(80), -1))
+            owner.addView(switch, FrameLayout.LayoutParams(AndroidUtilities.dp(160), AndroidUtilities.dp(40), Gravity.LEFT | Gravity.BOTTOM))
+            state["compact_switch_ref"] = WeakReference(switch)
+            state["compact_listeners"] = listeners
+        if switch is not None:
+            switch.setVisibility(View.VISIBLE if available else View.GONE)
+        if root is not None:
+            selected = available and state.get("compact_selected", False)
+            root.setVisibility(View.VISIBLE if selected else View.GONE)
+            if not selected:
+                self._close_picker_search(state, notify=True)
+        self._refresh_picker_content(state)
 
     def _native_picker_tab_present(self, state, tabs):
         reference = state.get("native_tab_ref")
@@ -1521,8 +2618,8 @@ class SevenTvEmojisPlugin(BasePlugin):
         tabs = get_private_field(owner, "currentTabs")
         if tabs is None or self._native_picker_tab_present(state, tabs):
             return
-        if int(tabs.size()) != 3:
-            raise ValueError("Нельзя добавить 7TV: штатных страниц не три")
+        if not self._panel_available(state):
+            raise ValueError("Нельзя добавить 7TV: поле ввода недоступно")
         clazz = tabs.get(0).getClass()
         constructors = clazz.getDeclaredConstructors()
         target = None
@@ -1542,7 +2639,7 @@ class SevenTvEmojisPlugin(BasePlugin):
         if not set_private_field(tab, "type", Integer(3)) or not set_private_field(tab, "view", root):
             raise ValueError("Не удалось заполнить страницу 7TV")
         state["native_tab_ref"] = WeakReference(tab)
-        tabs.add(tab)
+        tabs.add(self._picker_position(state), tab)
         self.log("7TV: picker: added native fourth Tab after getCount hook bypass")
 
     def _remove_native_picker_tab(self, state):
@@ -1554,19 +2651,96 @@ class SevenTvEmojisPlugin(BasePlugin):
             tabs.remove(state["native_tab_ref"].get())
         state.pop("native_tab_ref", None)
 
+    def _picker_presentation(self, state):
+        count = len(state["items"])
+        channel = state.get("channel_filter")
+        source = self._channel_profiles.get(channel, {}).get("display_name", channel) if channel else "Все каналы"
+        if count:
+            suffix = " · обновление…" if getattr(self, "_catalog_loading", False) else ""
+            return f"{source} · {count}{suffix}", "", "", ""
+        if getattr(self, "_catalog_loading", False):
+            return "Обновление каталога", "Загружаем смайлы…", "Они появятся здесь после загрузки.", ""
+        if state.get("query", "").strip() or channel:
+            return "Поиск", "Ничего не найдено", "Попробуйте другое имя или посмотрите все каналы.", "Сбросить поиск"
+        if getattr(self, "_catalog_errors", []):
+            return "Каталог", "Не удалось загрузить смайлы", "Проверьте подключение к интернету и повторите загрузку.", "Повторить"
+        return "Каталог", "Пока нет смайлов", "Обновите каталог. Twitch-каналы можно добавить в настройках плагина.", "Обновить каталог"
+
+    def _picker_action(self, state, action):
+        if not self._panel_available(state):
+            return
+        if action == "clear" or (action == "empty" and (
+            state.get("query", "").strip() or state.get("channel_filter")
+        )):
+            if action == "empty":
+                state["channel_filter"] = None
+            state["query"] = ""
+            search = self._panel_view(state, "search")
+            if search is not None:
+                search.setText("")
+            self._refresh_picker_content(state)
+        elif action == "empty":
+            self._on_reload(None)
+
+    def _refresh_picker_theme(self, state):
+        root = self._panel_view(state, "root")
+        if root is None:
+            return
+        colors = tuple(Theme.getColor(key) for key in (
+            Theme.key_chat_emojiPanelBackground,
+            Theme.key_windowBackgroundWhiteBlackText, Theme.key_windowBackgroundWhiteGrayText,
+            Theme.key_windowBackgroundWhiteBlueText,
+        ))
+        if state.get("theme_colors") == colors:
+            return
+        panel, text, muted, accent = colors
+        surface = _surface_color(text)
+        root.setBackgroundColor(0)  # Let EmojiView draw its native themed/blurred panel.
+        for name in ("search_row", "empty_action"):
+            view = self._panel_view(state, name)
+            if view is not None:
+                view.setBackground(_rounded_background(surface))
+        for name, color in (("search", text), ("empty_title", text), ("empty_detail", muted),
+                            ("status", muted), ("clear", muted), ("empty_action", accent)):
+            view = self._panel_view(state, name)
+            if view is not None:
+                view.setTextColor(color)
+        search = self._panel_view(state, "search")
+        if search is not None:
+            search.setHintTextColor(muted)
+        state["theme_colors"] = colors
+        state.pop("channel_signature", None)
+
     def _refresh_picker_content(self, state):
+        self._refresh_picker_theme(state)
+        # Validate a channel removed during refresh before filtering its items.
+        self._refresh_picker_channels(state)
         state["items"] = _picker_items(
             self._emotes, state["query"], state.get("channel_filter")
         ) if self._panel_available(state) else []
-        self._refresh_picker_channels(state)
         status = self._panel_view(state, "status")
         if status is not None:
-            message = (
-                f"Смайлов: {len(state['items'])}" if state["items"]
-                else "Ничего не найдено" if self._emotes
-                else "Укажите Twitch-каналы в настройках 7TV"
-            )
+            message, title, detail, action = self._picker_presentation(state)
             status.setText(message)
+            status.setVisibility(View.VISIBLE if (
+                state["query"] or self._catalog_loading or self._catalog_errors
+            ) else View.GONE)
+            for name, text in (("empty_title", title), ("empty_detail", detail), ("empty_action", action)):
+                view = self._panel_view(state, name)
+                if view is not None:
+                    view.setText(text)
+                    if name == "empty_action":
+                        view.setVisibility(View.VISIBLE if action else View.GONE)
+            empty = self._panel_view(state, "empty")
+            if empty is not None:
+                empty.setVisibility(View.GONE if state["items"] else View.VISIBLE)
+            grid = self._panel_view(state, "grid")
+            if grid is not None:
+                grid.setVisibility(View.VISIBLE if state["items"] else View.GONE)
+                grid.setColumnWidth(AndroidUtilities.dp(84 if state["query"] else 44))
+        clear = self._panel_view(state, "clear")
+        if clear is not None:
+            clear.setVisibility(View.VISIBLE if state["query"] else View.INVISIBLE)
         peer = state.get("grid_adapter")
         if peer is not None:
             peer.java.notifyDataSetChanged()
@@ -1579,81 +2753,101 @@ class SevenTvEmojisPlugin(BasePlugin):
         row = self._panel_view(state, "channel_row")
         if row is None:
             return
-        available = {}
-        for emote in self._emotes.values():
-            available.setdefault(emote.channel, emote)
-        channels = [name for name in _channels(self._channels_text) if name in available]
-        channels.extend(name for name in available if name not in channels)
+        available = {emote.channel for emote in self._emotes.values()}
+        channels = [name for name in _channels(getattr(self, "_channels_text", "")) if name in available]
+        channels.extend(sorted(available.difference(channels)))
         if state.get("channel_filter") not in channels:
             state["channel_filter"] = None
-        scroll_ref = state.get("channel_scroll_ref")
-        scroll = scroll_ref.get() if scroll_ref is not None else None
+        scroll = self._panel_view(state, "channel_scroll")
         if scroll is not None:
             scroll.setVisibility(View.VISIBLE if channels else View.GONE)
         signature = tuple(
             (name, self._channel_profiles.get(name, {}).get("display_name", name),
-             self._channel_avatar_urls.get(name))
-            for name in channels
+             self._channel_avatar_urls.get(name)) for name in channels
         )
         if signature != state.get("channel_signature"):
             row.removeAllViews()
-            state["channel_views"] = {}
-            state["all_channels_view_ref"] = None
-            if channels:
-                all_button = TextView(row.getContext())
-                all_button.setText("Все")
-                all_button.setTextSize(12.0)
-                all_button.setGravity(Gravity.CENTER)
-                all_button.setContentDescription("Показать смайлы всех каналов")
-                all_button.setOnClickListener(_PickerChannelClick(self, state, None))
-                row.addView(all_button, LinearLayout.LayoutParams(AndroidUtilities.dp(52), -1))
-                state["all_channels_view_ref"] = WeakReference(all_button)
-            for channel in channels:
-                profile = self._channel_profiles.get(channel, {})
-                display_name = str(profile.get("display_name") or channel)
-                chip = LinearLayout(row.getContext())
+            state["channel_views"], state["channel_chips"] = {}, {}
+            dp = AndroidUtilities.dp
+            foreground = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText)
+            muted = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText)
+            for channel in ([None] + channels if channels else []):
+                name = self._channel_profiles.get(channel, {}).get("display_name", channel) if channel else "Все"
+                context = row.getContext()
+                chip = LinearLayout(context)
                 chip.setOrientation(LinearLayout.VERTICAL)
                 chip.setGravity(Gravity.CENTER)
-                chip.setContentDescription(f"Показать смайлы канала {display_name}")
+                description = "Все каналы" if channel is None else f"Смайлы канала {name}"
+                chip.setContentDescription(description)
+                try:
+                    chip.setTooltipText(description)
+                except Exception:
+                    pass
+                chip.setFocusable(True)
                 chip.setOnClickListener(_PickerChannelClick(self, state, channel))
-                avatar = ImageView(row.getContext())
-                avatar.setScaleType(ImageView.ScaleType.CENTER_CROP)
-                avatar.setBackgroundColor(Theme.getColor(Theme.key_chat_emojiPanelBackground))
-                avatar.setContentDescription(display_name)
-                avatar.setImageBitmap(self._channel_avatar_bitmaps.get(channel))
-                chip.addView(avatar, LinearLayout.LayoutParams(AndroidUtilities.dp(42), AndroidUtilities.dp(42)))
-                label = TextView(row.getContext())
-                label.setText(display_name)
-                label.setTextSize(9.0)
+                ring = FrameLayout(context)
+                ring.setBackground(_rounded_background(0, 24))
+                placeholder = TextView(context)
+                placeholder.setGravity(Gravity.CENTER)
+                placeholder.setTextSize(12.0)
+                placeholder.setTextColor(foreground)
+                placeholder.setText("∞" if channel is None else str(name)[:2].upper())
+                placeholder.setBackground(_rounded_background(_surface_color(foreground), 20))
+                ring.addView(placeholder, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
+                if channel is not None:
+                    avatar = ImageView(context)
+                    avatar.setScaleType(ImageView.ScaleType.CENTER_CROP)
+                    avatar.setBackground(_rounded_background(_surface_color(foreground), 20))
+                    avatar.setClipToOutline(True)
+                    bitmap = self._channel_avatar_bitmaps.get(channel)
+                    avatar.setImageBitmap(bitmap)
+                    avatar.setVisibility(View.VISIBLE if bitmap is not None else View.INVISIBLE)
+                    ring.addView(avatar, FrameLayout.LayoutParams(dp(36), dp(36), Gravity.CENTER))
+                    state["channel_views"][channel] = WeakReference(avatar)
+                chip.addView(ring, LinearLayout.LayoutParams(dp(44), dp(44)))
+                label = TextView(context)
+                label.setText(str(name))
+                label.setTextSize(11.0)
+                label.setTextColor(muted)
                 label.setGravity(Gravity.CENTER)
                 label.setSingleLine(True)
                 label.setEllipsize(TextUtils.TruncateAt.END)
-                chip.addView(label, LinearLayout.LayoutParams(-1, AndroidUtilities.dp(18)))
-                row.addView(chip, LinearLayout.LayoutParams(AndroidUtilities.dp(60), -1))
-                state["channel_views"][channel] = WeakReference(avatar)
-                self._load_channel_avatar(channel)
+                label.setVisibility(View.GONE)
+                chip.addView(label, LinearLayout.LayoutParams(-1, dp(20)))
+                row.addView(chip, LinearLayout.LayoutParams(dp(48), dp(48)))
+                state["channel_chips"][channel] = {
+                    "chip": WeakReference(chip), "ring": WeakReference(ring),
+                    "label": WeakReference(label),
+                }
+                if channel is not None:
+                    self._load_channel_avatar(channel)
             state["channel_signature"] = signature
         self._update_picker_channel_selection(state)
 
     def _update_picker_channel_selection(self, state):
-        selected = state.get("channel_filter")
-        all_button = state.get("all_channels_view_ref")
-        all_button = all_button.get() if all_button is not None else None
-        if all_button is not None:
-            all_button.setAlpha(1.0 if selected is None else 0.5)
-        for channel, reference in state.get("channel_views", {}).items():
-            avatar = reference.get()
-            if avatar is not None:
-                avatar.setAlpha(1.0 if selected == channel else 0.55)
+        accent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText)
+        muted = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText)
+        for channel, refs in state.get("channel_chips", {}).items():
+            selected = state.get("channel_filter") == channel
+            chip, ring, label = (refs[name].get() for name in ("chip", "ring", "label"))
+            if chip is not None:
+                chip.setSelected(selected)
+            if ring is not None:
+                ring.setBackground(_rounded_background(0, 24, accent if selected else None))
+            if label is not None:
+                label.setTextColor(accent if selected else muted)
 
     def _select_picker_channel(self, state, channel):
         if not self._panel_available(state):
             return
         state["channel_filter"] = channel
         self._refresh_picker_content(state)
+        grid = self._panel_view(state, "grid")
+        if grid is not None:
+            grid.setSelection(0)
 
     def _load_channel_avatar(self, channel):
-        if channel in self._channel_avatar_bitmaps or channel in self._loading_channel_avatars:
+        if not self._alive or channel in self._channel_avatar_bitmaps or channel in self._loading_channel_avatars:
             return
         url = self._channel_avatar_urls.get(channel)
         if not url:
@@ -1661,6 +2855,8 @@ class SevenTvEmojisPlugin(BasePlugin):
         self._loading_channel_avatars.add(channel)
 
         def worker():
+            if not self._alive:
+                return
             bitmap = None
             try:
                 fingerprint = hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
@@ -1675,7 +2871,7 @@ class SevenTvEmojisPlugin(BasePlugin):
                 self.log(f"7TV: channel avatar download failed for {channel}: {exc}")
             run_on_ui_thread(lambda: self._channel_avatar_ready(channel, url, bitmap))
 
-        run_on_queue(worker)
+        self._submit_network(worker)
 
     def _channel_avatar_ready(self, channel, url, bitmap):
         self._loading_channel_avatars.discard(channel)
@@ -1689,68 +2885,121 @@ class SevenTvEmojisPlugin(BasePlugin):
             self._load_channel_avatar(channel)
             return
         if bitmap is not None:
-            previous = self._channel_avatar_bitmaps.get(channel)
-            if previous is not None:
-                previous.recycle()
+            # ImageViews may still retain the previous bitmap for a draw frame.
+            # Let Android release it after those references disappear.
             self._channel_avatar_bitmaps[channel] = bitmap
         for state in tuple(self._panels.values()):
             reference = state.get("channel_views", {}).get(channel)
             avatar = reference.get() if reference is not None else None
             if avatar is not None and bitmap is not None:
                 avatar.setImageBitmap(bitmap)
+                avatar.setVisibility(View.VISIBLE)
 
     def _ensure_picker_page(self, state):
         root = self._panel_view(state, "root")
         if root is not None:
             return root
-        self._clear_picker_cells(state)
         owner = state["owner_ref"].get()
-        context = owner.getContext()
-        dp = AndroidUtilities.dp
+        context, dp = owner.getContext(), AndroidUtilities.dp
+        text_color = Theme.getColor(Theme.key_windowBackgroundWhiteBlackText)
+        muted = Theme.getColor(Theme.key_windowBackgroundWhiteGrayText)
+        surface = _surface_color(text_color)
+        accent = Theme.getColor(Theme.key_windowBackgroundWhiteBlueText)
         root = LinearLayout(context)
         root.setOrientation(LinearLayout.VERTICAL)
-        root.setPadding(dp(8), dp(4), dp(8), dp(52))
-        root.setBackgroundColor(Theme.getColor(Theme.key_chat_emojiPanelBackground))
+        root.setPadding(dp(4), 0, dp(4), dp(52))
+        root.setBackgroundColor(0)
         channel_scroll = HorizontalScrollView(context)
         channel_scroll.setHorizontalScrollBarEnabled(False)
         channel_row = LinearLayout(context)
         channel_row.setOrientation(LinearLayout.HORIZONTAL)
-        channel_scroll.addView(
-            channel_row, jclass("android.widget.FrameLayout$LayoutParams")(-2, -1)
-        )
-        root.addView(channel_scroll, LinearLayout.LayoutParams(-1, dp(68)))
+        channel_scroll.addView(channel_row, FrameLayout.LayoutParams(-2, -1))
+        root.addView(channel_scroll, LinearLayout.LayoutParams(-1, dp(48)))
+
+        search_row = LinearLayout(context)
+        search_row.setGravity(Gravity.CENTER_VERTICAL)
+        search_row.setBackground(_rounded_background(surface))
         search = AndroidEditText(context)
         search.setSingleLine(True)
-        search.setTextSize(16.0)
-        search.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
-        search.setHintTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
-        search.setHint("Найти смайл 7TV, Twitch или канал")
+        search.setTextSize(15.0)
+        search.setTextColor(text_color)
+        search.setHintTextColor(muted)
+        search.setHint("Поиск")
+        search.setContentDescription("Поиск смайлов 7TV и Twitch")
+        search.setBackground(ColorDrawable(0))
+        search.setPadding(dp(12), 0, 0, 0)
         search.setText(state["query"])
-        root.addView(search, LinearLayout.LayoutParams(-1, dp(44)))
+        search_row.addView(search, LinearLayout.LayoutParams(0, -1, 1.0))
+        clear = TextView(context)
+        clear.setText("×")
+        clear.setTextSize(24.0)
+        clear.setTextColor(muted)
+        clear.setGravity(Gravity.CENTER)
+        clear.setFocusable(True)
+        clear.setContentDescription("Очистить поиск")
+        clear.setOnClickListener(_PickerAction(self, state, "clear"))
+        search_row.addView(clear, LinearLayout.LayoutParams(dp(48), -1))
+        root.addView(search_row, LinearLayout.LayoutParams(-1, dp(40)))
         status = TextView(context)
         status.setTextSize(12.0)
-        status.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
-        root.addView(status, LinearLayout.LayoutParams(-1, dp(26)))
+        status.setTextColor(muted)
+        status.setPadding(dp(8), 0, dp(8), 0)
+        status.setGravity(Gravity.CENTER_VERTICAL)
+        status.setSingleLine(True)
+        status.setEllipsize(TextUtils.TruncateAt.END)
+        root.addView(status, LinearLayout.LayoutParams(-1, dp(28)))
+
+        content = FrameLayout(context)
         grid = GridView(context)
         grid.setNumColumns(GridView.AUTO_FIT)
-        grid.setColumnWidth(dp(76))
+        grid.setColumnWidth(dp(44))
         grid.setStretchMode(GridView.STRETCH_COLUMN_WIDTH)
-        grid.setHorizontalSpacing(dp(4))
-        grid.setVerticalSpacing(dp(4))
+        grid.setHorizontalSpacing(0)
+        grid.setVerticalSpacing(0)
         grid.setClipToPadding(False)
-        root.addView(grid, LinearLayout.LayoutParams(-1, 0, 1.0))
-        state["root_ref"] = WeakReference(root)
-        state["channel_scroll_ref"] = WeakReference(channel_scroll)
-        state["channel_row_ref"] = WeakReference(channel_row)
-        state["grid_ref"] = WeakReference(grid)
-        state["status_ref"] = WeakReference(status)
-        state["search_ref"] = WeakReference(search)
+        content.addView(grid, FrameLayout.LayoutParams(-1, -1))
+        empty = LinearLayout(context)
+        empty.setOrientation(LinearLayout.VERTICAL)
+        empty.setGravity(Gravity.CENTER)
+        empty.setPadding(dp(12), 0, dp(12), 0)
+        title = TextView(context)
+        title.setTextSize(16.0)
+        title.setTextColor(text_color)
+        title.setGravity(Gravity.CENTER)
+        empty.addView(title, LinearLayout.LayoutParams(-1, -2))
+        detail = TextView(context)
+        detail.setTextSize(12.0)
+        detail.setTextColor(muted)
+        detail.setGravity(Gravity.CENTER)
+        detail.setPadding(0, dp(4), 0, dp(4))
+        empty.addView(detail, LinearLayout.LayoutParams(-1, -2))
+        action = TextView(context)
+        action.setTextSize(14.0)
+        action.setTextColor(accent)
+        action.setGravity(Gravity.CENTER)
+        action.setPadding(dp(16), 0, dp(16), 0)
+        action.setBackground(_rounded_background(surface))
+        action.setFocusable(True)
+        action.setOnClickListener(_PickerAction(self, state, "empty"))
+        empty.addView(action, LinearLayout.LayoutParams(-2, dp(48)))
+        content.addView(empty, FrameLayout.LayoutParams(-1, -1))
+        root.addView(content, LinearLayout.LayoutParams(-1, 0, 1.0))
+        for name, view in (
+            ("root", root), ("channel_scroll", channel_scroll), ("channel_row", channel_row),
+            ("grid", grid), ("status", status), ("search", search), ("search_row", search_row), ("clear", clear),
+            ("empty", empty), ("empty_title", title), ("empty_detail", detail), ("empty_action", action),
+        ):
+            state[name + "_ref"] = WeakReference(view)
         state["grid_adapter"] = _PickerAdapter.new_instance(init_args=[self, state])
         state["click_listener"] = _PickerClick(self, state)
+        state["long_click_listener"] = _PickerLongClick(self, state)
+        state["touch_listener"] = _PickerTouch(self, state)
         state["search_listener"] = _PickerSearch(self, state)
         state["search_touch_listener"] = _PickerSearchTouch(self, state)
         grid.setAdapter(state["grid_adapter"].java)
         grid.setOnItemClickListener(state["click_listener"])
+        grid.setOnItemLongClickListener(state["long_click_listener"])
+        grid.setOnTouchListener(state["touch_listener"])
         search.addTextChangedListener(state["search_listener"])
         search.setOnTouchListener(state["search_touch_listener"])
         self._refresh_picker_content(state)
@@ -1766,23 +3015,40 @@ class SevenTvEmojisPlugin(BasePlugin):
             cell = LinearLayout(context)
             cell.setOrientation(LinearLayout.VERTICAL)
             cell.setGravity(Gravity.CENTER)
-            cell.setLayoutParams(jclass("android.widget.AbsListView$LayoutParams")(-1, dp(76)))
+            cell.setPadding(dp(2), dp(2), dp(2), dp(2))
             thumb = TextView(context)
             thumb.setTextSize(28.0)
+            thumb.setIncludeFontPadding(False)
             thumb.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
             thumb.setGravity(Gravity.CENTER)
-            cell.addView(thumb, LinearLayout.LayoutParams(-1, dp(48)))
+            cell.addView(thumb, LinearLayout.LayoutParams(-1, dp(44)))
             label = TextView(context)
-            label.setTextSize(10.0)
+            label.setTextSize(12.0)
             label.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
             label.setGravity(Gravity.CENTER)
             label.setSingleLine(True)
             label.setEllipsize(TextUtils.TruncateAt.END)
             cell.addView(label, LinearLayout.LayoutParams(-1, dp(20)))
-            record = {"thumb_ref": WeakReference(thumb), "label_ref": WeakReference(label), "peer": None}
+            source = TextView(context)
+            source.setTextSize(10.0)
+            source.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText))
+            source.setGravity(Gravity.CENTER)
+            source.setSingleLine(True)
+            source.setEllipsize(TextUtils.TruncateAt.END)
+            cell.addView(source, LinearLayout.LayoutParams(-1, dp(14)))
+            record = {
+                "thumb_ref": WeakReference(thumb), "label_ref": WeakReference(label),
+                "source_ref": WeakReference(source), "peer": None,
+            }
             state["cells"][int(System.identityHashCode(cell))] = record
         emote = state["items"][position]
+        show_labels = bool(state["query"])
+        cell.setLayoutParams(jclass("android.widget.AbsListView$LayoutParams")(
+            -1, AndroidUtilities.dp(88 if show_labels else 48)))
         record["emote"] = emote
+        record["show_labels"] = show_labels
+        for name in ("label_ref", "source_ref"):
+            record[name].get().setVisibility(View.VISIBLE if show_labels else View.GONE)
         cell.setContentDescription(f"{emote.code}, {_emote_source(emote)}")
         self._bind_picker_preview(record)
         return cell
@@ -1795,15 +3061,26 @@ class SevenTvEmojisPlugin(BasePlugin):
             return
         emote = record["emote"]
         label.setText(emote.code)
-        preview = self._previews.get(emote.emote_id)
+        label.setTextColor(record.get("title_color", Theme.getColor(Theme.key_windowBackgroundWhiteBlackText)))
+        source = record.get("source_ref")
+        source = source.get() if source is not None else None
+        if source is not None:
+            source.setText(_emote_source(emote))
+            source.setTextColor(record.get("source_color", Theme.getColor(Theme.key_windowBackgroundWhiteGrayText)))
+        preview = record.get("preview_override")
         if preview is None:
-            thumb.setText("…")
+            preview = self._previews.get(emote.emote_id)
+        if preview is None:
+            thumb.setText("↻" if emote.emote_id in getattr(self, "_preview_errors", set()) else "…")
             self._load_preview(emote)
             return
         animated = bool(emote.preview_animation_url)
         width = int(preview.width() if animated else preview.getWidth())
         height = int(preview.height() if animated else preview.getHeight())
-        scale = min(AndroidUtilities.dp(64) / max(1, width), AndroidUtilities.dp(32) / max(1, height))
+        max_width, max_height = record.get("preview_size", (
+            AndroidUtilities.dp(64 if record.get("show_labels") else 40),
+            AndroidUtilities.dp(36 if record.get("show_labels") else 40)))
+        scale = min(max_width / max(1, width), max_height / max(1, height))
         width, height = max(1, round(width * scale)), max(1, round(height * scale))
         text = SpannableString(" ")
         if animated:
@@ -1840,6 +3117,318 @@ class SevenTvEmojisPlugin(BasePlugin):
             for record in tuple(state["cells"].values()):
                 if record.get("emote") is not None and record["emote"].emote_id == emote_id:
                     self._bind_picker_preview(record)
+        session = getattr(self, "_picker_preview", None)
+        if session is not None and session["emote"].emote_id == emote_id and session.get("record"):
+            self._bind_picker_preview(session["record"])
+
+    @staticmethod
+    def _preview_identity(emote):
+        return emote.emote_id, emote.channel, emote.provider, emote.code
+
+    def _picker_preview_valid(self, session):
+        if getattr(self, "_picker_preview", None) is not session:
+            return False
+        state, grid = session["state"], session["grid_ref"].get()
+        if (not self._panel_available(state) or grid is None or not grid.isShown()
+                or int(grid.getWindowVisibility()) != View.VISIBLE):
+            return False
+        pager = self._panel_view(state, "pager")
+        if (pager is not None and not state.get("compact_panel")
+                and int(pager.getCurrentItem()) != self._picker_position(state)):
+            return False
+        if int(UserConfig.getInstance(state["account"]).getClientUserId()) != session["user_id"]:
+            return False
+        return any(self._preview_identity(item) == self._preview_identity(session["emote"])
+                   for item in state["items"])
+
+    def _picker_touch(self, state, grid, event):
+        action = int(event.getActionMasked())
+        session = getattr(self, "_picker_preview", None)
+        if action == MotionEvent.ACTION_DOWN:
+            self._dismiss_picker_preview()
+            state["suppress_click_until"] = 0
+            position = int(grid.pointToPosition(int(event.getX()), int(event.getY())))
+            if not self._panel_available(state) or not 0 <= position < len(state["items"]):
+                return False
+            session = self._new_picker_preview(state, grid, position)
+            session["down"] = float(event.getX()), float(event.getY())
+            run_on_ui_thread(lambda: self._open_picker_preview(session), _PICKER_PREVIEW_DELAY)
+            return False  # GridView retains ordinary clicks and scrolling.
+        if session is None or session["state"] is not state:
+            return False
+        consumed = session["phase"] != "armed"
+        if action in (MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN):
+            self._dismiss_picker_preview(session)
+            return consumed
+        if action == MotionEvent.ACTION_UP:
+            session["holding"] = False
+            if session["phase"] != "menu":
+                self._dismiss_picker_preview(session)
+            if consumed:
+                state["suppress_click_until"] = int(SystemClock.uptimeMillis()) + 400
+            return consumed
+        if action == MotionEvent.ACTION_MOVE:
+            if session["phase"] == "armed":
+                x, y = session["down"]
+                if math.hypot(float(event.getX()) - x, float(event.getY()) - y) > AndroidUtilities.dp(8):
+                    self._dismiss_picker_preview(session)
+                return False
+            if session["phase"] == "preview":
+                position = int(grid.pointToPosition(int(event.getX()), int(event.getY())))
+                if 0 <= position < len(state["items"]):
+                    emote = state["items"][position]
+                    if self._preview_identity(emote) != self._preview_identity(session["emote"]):
+                        session["emote"] = emote
+                        record = session.get("record")
+                        if record is not None:
+                            record.pop("preview_override", None)
+                            record["emote"] = emote
+                            self._bind_picker_preview(record)
+                        self._load_picker_large_preview(session, emote)
+                        self._schedule_picker_menu(session)
+            return True
+        return consumed
+
+    def _new_picker_preview(self, state, grid, position):
+        self._dismiss_picker_preview()
+        session = {"state": state, "grid_ref": WeakReference(grid),
+                   "emote": state["items"][position], "phase": "armed", "holding": True,
+                   "user_id": int(UserConfig.getInstance(state["account"]).getClientUserId())}
+        self._picker_preview = session
+        return session
+
+    def _begin_picker_preview(self, state, grid, cell, position):
+        # Accessibility long-clicks use the same preview/menu path.
+        session = getattr(self, "_picker_preview", None)
+        if session is not None and session["state"] is state and session["phase"] != "armed":
+            return True
+        session = self._new_picker_preview(state, grid, position)
+        self._open_picker_preview(session)
+        return getattr(self, "_picker_preview", None) is session
+
+    def _open_picker_preview(self, session):
+        if not self._picker_preview_valid(session) or not session["holding"]:
+            self._dismiss_picker_preview(session)
+            return
+        session["phase"] = "preview"
+        state, grid = session["state"], session["grid_ref"].get()
+        state["suppress_click_until"] = int(SystemClock.uptimeMillis()) + 400
+        try:
+            grid.cancelLongPress()
+            grid.requestDisallowInterceptTouchEvent(True)
+            cancel = MotionEvent.obtain(0, 0, MotionEvent.ACTION_CANCEL, 0.0, 0.0, 0)
+            try:
+                grid.onTouchEvent(cancel)
+            finally:
+                cancel.recycle()
+            self._show_picker_preview(session)
+            self._retry_failed_preview(session["emote"])
+            self._load_picker_large_preview(session, session["emote"])
+            self._schedule_picker_menu(session)
+            self._guard_picker_preview(session)
+        except Exception as exc:
+            self._dismiss_picker_preview(session)
+            self.log(f"7TV: picker preview failed: {exc}")
+
+    def _schedule_picker_menu(self, session):
+        token = session["menu_token"] = object()
+        run_on_ui_thread(lambda: self._open_picker_preview_menu(session, token), _PICKER_MENU_DELAY)
+
+    def _open_picker_preview_menu(self, session, token):
+        if (not self._picker_preview_valid(session) or not session["holding"]
+                or session.get("menu_token") is not token or session["phase"] != "preview"):
+            return
+        try:
+            self._show_picker_preview_menu(session)
+            session["phase"] = "menu"
+        except Exception as exc:
+            self._dismiss_picker_preview(session)
+            self.log(f"7TV: preview menu failed: {exc}")
+
+    def _guard_picker_preview(self, session):
+        if not self._picker_preview_valid(session):
+            self._dismiss_picker_preview(session)
+            return
+        run_on_ui_thread(lambda: self._guard_picker_preview(session), 200)
+
+    def _dismiss_picker_preview(self, session=None, dismiss_window=True):
+        current = getattr(self, "_picker_preview", None)
+        if current is None or session is not None and current is not session:
+            return
+        self._picker_preview = None  # Invalidate timers before PopupWindow callbacks.
+        if current["phase"] != "armed":
+            current["state"]["suppress_click_until"] = int(SystemClock.uptimeMillis()) + 400
+        grid = current["grid_ref"].get()
+        if grid is not None:
+            grid.requestDisallowInterceptTouchEvent(False)
+        record = current.pop("record", None)
+        if record is not None:
+            self._clear_picker_cell(record)
+        popup = current.pop("popup", None)
+        if popup is not None and dismiss_window:
+            popup.dismiss()
+        current.pop("root", None)
+
+    def _show_picker_preview(self, session):
+        grid = session["grid_ref"].get()
+        owner = session["state"]["owner_ref"].get()
+        context, dp = grid.getContext(), AndroidUtilities.dp
+        visible = Rect()
+        owner.getWindowVisibleDisplayFrame(visible)
+        width = int(visible.width()) or dp(360)
+        height = int(visible.height()) or dp(640)
+        location = jarray(jint)(2)
+        owner.getLocationOnScreen(location)
+        size = max(dp(64), min(dp(240), int(width * 0.6), int(height * 0.28)))
+        top = max(dp(12), (int(location[1]) - int(visible.top)) // 2 - size // 2 - dp(44))
+        top = min(top, max(dp(12), height - size - dp(300)))
+        session["menu_top"] = top + size + dp(60)
+        root = FrameLayout(context)
+        root.setBackgroundColor(0x12000000)
+        root.setFocusableInTouchMode(True)
+        root.setOnClickListener(_PreviewAction(self, session, "close"))
+        card = LinearLayout(context)
+        card.setOrientation(LinearLayout.VERTICAL)
+        card.setGravity(Gravity.CENTER)
+        label = TextView(context)
+        label.setTextSize(18.0)
+        label.setTextColor(-1)
+        label.setShadowLayer(1.0, 0.0, 1.0, -16777216)
+        label.setGravity(Gravity.CENTER)
+        label.setSingleLine(True)
+        label.setEllipsize(TextUtils.TruncateAt.END)
+        card.addView(label, LinearLayout.LayoutParams(-1, dp(26)))
+        source = TextView(context)
+        source.setTextSize(12.0)
+        source.setTextColor(-3355444)
+        source.setShadowLayer(1.0, 0.0, 1.0, -16777216)
+        source.setGravity(Gravity.CENTER)
+        source.setSingleLine(True)
+        card.addView(source, LinearLayout.LayoutParams(-1, dp(18)))
+        thumb = TextView(context)
+        thumb.setGravity(Gravity.CENTER)
+        thumb.setIncludeFontPadding(False)
+        card.addView(thumb, LinearLayout.LayoutParams(-1, size))
+        params = FrameLayout.LayoutParams(-1, size + dp(44), Gravity.TOP | Gravity.CENTER_HORIZONTAL)
+        params.topMargin = top
+        root.addView(card, params)
+        record = {"emote": session["emote"], "thumb_ref": WeakReference(thumb),
+                  "label_ref": WeakReference(label), "source_ref": WeakReference(source),
+                  "title_color": -1, "source_color": -3355444,
+                  "preview_size": (size, size), "peer": None}
+        session["record"], session["root"] = record, root
+        session["width"], session["height"] = width, height
+        popup = PopupWindow(root, -1, -1, True)
+        session["popup"] = popup
+        popup.setBackgroundDrawable(ColorDrawable(0))
+        popup.setFocusable(True)
+        popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED)
+        popup.setOnDismissListener(_PreviewDismiss(self, session))
+        popup.showAtLocation(owner.getRootView(), Gravity.TOP | Gravity.LEFT, 0, 0)
+        self._bind_picker_preview(record)
+        try:
+            card.setScaleX(0.8)
+            card.setScaleY(0.8)
+            card.animate().scaleX(1.0).scaleY(1.0).setDuration(150).start()
+        except Exception:
+            card.setScaleX(1.0)
+            card.setScaleY(1.0)
+
+    def _show_picker_preview_menu(self, session):
+        root, dp = session["root"], AndroidUtilities.dp
+        context = root.getContext()
+        actions = (("insert", "Вставить эмодзи", "msg_send"),
+                   ("copy", "Копировать код", "msg_copy"),
+                   ("channel", "Показать канал", "msg_stickers"),
+                   ("original", "Открыть оригинал", "msg_openin"))
+        try:
+            menu = jclass("org.telegram.ui.ActionBar.ActionBarPopupWindow$ActionBarPopupWindowLayout")(context)
+            item_class = jclass("org.telegram.ui.ActionBar.ActionBarMenuSubItem")
+            for index, (action, text, icon) in enumerate(actions):
+                item = item_class(context, index == 0, index == len(actions) - 1)
+                resource = context.getResources().getIdentifier(icon, "drawable", context.getPackageName())
+                item.setTextAndIcon(text, int(resource))
+                item.setOnClickListener(_PreviewAction(self, session, action))
+                menu.addView(item, LinearLayout.LayoutParams(-1, dp(48)))
+        except Exception as exc:
+            self.log(f"7TV: native preview menu unavailable: {exc}")
+            menu = LinearLayout(context)
+            menu.setOrientation(LinearLayout.VERTICAL)
+            menu.setBackground(_rounded_background(Theme.getColor(Theme.key_chat_messagePanelBackground)))
+            for action, text, _icon in actions:
+                item = TextView(context)
+                item.setText(text)
+                item.setTextSize(16.0)
+                item.setGravity(Gravity.CENTER_VERTICAL)
+                item.setPadding(dp(18), 0, dp(18), 0)
+                item.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlackText))
+                item.setOnClickListener(_PreviewAction(self, session, action))
+                menu.addView(item, LinearLayout.LayoutParams(-1, dp(48)))
+            scroll = ScrollView(context)
+            scroll.addView(menu, FrameLayout.LayoutParams(-1, -2))
+            menu = scroll
+        menu_height = min(dp(208), max(dp(48), session["height"] - dp(24)))
+        params = FrameLayout.LayoutParams(min(session["width"] - dp(24), dp(272)), menu_height,
+                                         Gravity.TOP | Gravity.CENTER_HORIZONTAL)
+        params.topMargin = max(dp(8), min(session["menu_top"], session["height"] - menu_height - dp(12)))
+        root.addView(menu, params)
+        root.setBackgroundColor(-1728053248)  # 0x99000000, signed Android color.
+        popup = session["popup"]
+        popup.setFocusable(True)
+        popup.update()
+
+    def _load_picker_large_preview(self, session, emote):
+        identity = self._preview_identity(emote)
+        def worker():
+            if not self._alive or getattr(self, "_picker_preview", None) is not session:
+                return
+            image = None
+            try:
+                animated = bool(emote.preview_animation_url)
+                path = self._emote_source_path(emote, "gif" if animated else "png")
+                if not path.exists():
+                    self._download(emote.animation_url if animated else emote.source_url, path)
+                image = Movie.decodeFile(str(path)) if animated else BitmapFactory.decodeFile(str(path))
+                width, height = ((int(image.width()), int(image.height())) if animated
+                                 else (int(image.getWidth()), int(image.getHeight())))
+                if width <= 0 or height <= 0 or width * height > 4 * 1024 * 1024:
+                    raise ValueError("Invalid large preview dimensions")
+            except Exception as exc:
+                image = None
+                self.log(f"7TV: large preview unavailable: {exc}")
+            def ready():
+                if (image is not None and self._picker_preview_valid(session)
+                        and self._preview_identity(session["emote"]) == identity and session.get("record")):
+                    session["record"]["preview_override"] = image
+                    self._bind_picker_preview(session["record"])
+            run_on_ui_thread(ready)
+        self._submit_network(worker)
+
+    def _picker_preview_action(self, session, action):
+        if action == "close":
+            self._dismiss_picker_preview(session)
+            return
+        if not self._picker_preview_valid(session) or session["phase"] != "menu":
+            self._dismiss_picker_preview(session)
+            return
+        state, emote = session["state"], session["emote"]
+        position = next((i for i, item in enumerate(state["items"])
+                         if self._preview_identity(item) == self._preview_identity(emote)), -1)
+        self._dismiss_picker_preview(session)
+        try:
+            if action == "insert":
+                self._pick_emote(state, position)
+            elif action == "copy":
+                clipboard = state["owner_ref"].get().getContext().getSystemService("clipboard")
+                clipboard.setPrimaryClip(jclass("android.content.ClipData").newPlainText(emote.code, emote.code))
+            elif action == "channel":
+                self._select_picker_channel(state, emote.channel)
+            elif action == "original":
+                jclass("org.telegram.messenger.browser.Browser").openUrl(
+                    state["owner_ref"].get().getContext(), emote.source_url)
+        except Exception as exc:
+            self.log(f"7TV: preview action failed: {exc}")
+            BulletinHelper.show_error("Не удалось выполнить действие со смайлом")
 
     def _open_picker_search(self, state, search):
         if not self._panel_available(state):
@@ -1866,12 +3455,13 @@ class SevenTvEmojisPlugin(BasePlugin):
     def _pick_emote(self, state, position):
         if not self._panel_available(state) or not 0 <= position < len(state["items"]):
             return
+        self._retry_failed_preview(state["items"][position])
         try:
             owner = state["owner_ref"].get()
             enter_view = state["enter_ref"].get()
-            if enter_view is None or int(System.identityHashCode(enter_view.getEmojiView())) != int(System.identityHashCode(owner)):
+            if enter_view is None or int(System.identityHashCode(self._input_panel(enter_view))) != int(System.identityHashCode(owner)):
                 return
-            editor = enter_view.messageEditText
+            editor = self._input_field(enter_view)
             text = editor.getText()
             first, last = int(editor.getSelectionStart()), int(editor.getSelectionEnd())
             if first < 0 or last < 0:
@@ -1919,12 +3509,7 @@ class SevenTvEmojisPlugin(BasePlugin):
         ):
             raise ValueError("Unexpected emote image URL")
         request = Request(url, headers={"User-Agent": "exteraGram-7TV/2"})
-        with urlopen(request, timeout=20) as response:
-            data = response.read(8 * 1024 * 1024 + 1)
-        if len(data) > 8 * 1024 * 1024:
-            raise ValueError("7TV image exceeds 8 MB")
-        if not data:
-            raise ValueError("7TV returned an empty image")
+        data = _read_url(request, 8 * 1024 * 1024)
         temp = SevenTvEmojisPlugin._temporary_path(path)
         try:
             temp.write_bytes(data)
@@ -1942,12 +3527,7 @@ class SevenTvEmojisPlugin(BasePlugin):
         ):
             raise ValueError("Unexpected channel avatar URL")
         request = Request(url, headers={"User-Agent": "exteraGram-7TV/2"})
-        with urlopen(request, timeout=20) as response:
-            data = response.read(4 * 1024 * 1024 + 1)
-        if len(data) > 4 * 1024 * 1024:
-            raise ValueError("Channel avatar exceeds 4 MB")
-        if not data:
-            raise ValueError("Channel avatar is empty")
+        data = _read_url(request, 4 * 1024 * 1024)
         temp = SevenTvEmojisPlugin._temporary_path(path)
         try:
             temp.write_bytes(data)
@@ -1961,24 +3541,363 @@ class SevenTvEmojisPlugin(BasePlugin):
         os.close(fd)
         return Path(name)
 
+    def _setup_outgoing_hooks(self):
+        clazz = find_class("org.telegram.messenger.SendMessagesHelper")
+        if clazz is None:
+            self.log("7TV: outgoing helper unavailable")
+            return
+        installed = 0
+        for name in ("sendMessage", "editMessage", "prepareSendingMedia", "prepareSendingDocuments"):
+            try:
+                self.hook_all_methods(clazz, name, _OutgoingMessageHook(self))
+                installed += 1
+            except Exception as exc:
+                self.log(f"7TV: outgoing hook {name} unavailable: {exc}")
+        self.log(f"7TV: outgoing hooks: {installed}")
+        stories = find_class("org.telegram.ui.Stories.StoriesController")
+        if stories is not None:
+            self.hook_all_methods(stories, "uploadStory", _OutgoingMessageHook(self, ("story",)))
+
+    @staticmethod
+    def _outgoing_layout(method):
+        name = str(method.getName())
+        types = method.getParameterTypes()
+        names = [str(types[i].getName()) for i in range(len(types))]
+        if name == "sendMessage" and len(names) == 1 and names[0].endswith("$SendMessageParams"):
+            return ("params",)
+        if name == "sendMessage" and len(names) >= 26 and names[:2] == ["java.lang.String", "java.lang.String"]:
+            # Process only the final overload: wrappers may call it internally.
+            if names[-1] == "boolean" and len(names) >= 27:
+                return ("legacy", names.index("java.util.ArrayList"))
+        if name == "editMessage" and len(names) >= 6 and names[1] == "java.lang.String":
+            return ("edit", names.index("java.util.ArrayList"))
+        if name == "prepareSendingMedia" and len(names) >= 3 and names[1] == "java.util.ArrayList":
+            return ("media",)
+        if name == "prepareSendingDocuments" and len(names) > 5 and names[4] in ("java.lang.String", "java.lang.CharSequence"):
+            return ("documents", names[5] == "java.util.ArrayList")
+        return None
+
+    @staticmethod
+    def _copy_java_fields(value):
+        clazz = value.getClass()
+        copied = jclass(str(clazz.getName()))()
+        fields = clazz.getFields()
+        primitive_boxes = {
+            "boolean": lambda item: Boolean(bool(item)),
+            "byte": lambda item: Byte(int(item)),
+            "char": lambda item: Character(str(item)[0]),
+            "short": lambda item: Short(int(item)),
+            "int": lambda item: Integer(int(item)),
+            "long": lambda item: Long(int(item)),
+            "float": lambda item: Float(float(item)),
+            "double": lambda item: Double(float(item)),
+        }
+        for index in range(len(fields)):
+            field = fields[index]
+            if int(field.getModifiers()) & 8:  # Modifier.STATIC
+                continue
+            field_value = field.get(value)
+            field_type = field.getType()
+            if field_type.isPrimitive():
+                box = primitive_boxes.get(str(field_type.getName()))
+                if box is not None:
+                    field_value = box(field_value)
+            field.set(copied, field_value)
+        return copied
+
+    def _wire_replacements(self, account, text, entities, choices):
+        protected = []
+        for entity in (_java_list(entities) if entities is not None else []):
+            try:
+                name = str(entity.getClass().getSimpleName())
+            except Exception:
+                name = type(entity).__name__
+            if name in ("TL_messageEntityCustomEmoji", "TL_messageEntityCode", "TL_messageEntityPre", "TL_messageEntityUrl"):
+                protected.append((int(entity.offset), int(entity.offset) + int(entity.length)))
+        offsets = _utf16_offsets(text)
+        result = []
+        for first, last, emote in self._matches(text, choices):
+            start, end = offsets[first], offsets[last]
+            if any(start < b and end > a for a, b in protected):
+                continue
+            result.append((start, end, emote))
+        return result
+
+    def _convert_wire(self, account, text, entities, replacements):
+        # Keep offsets in UTF-16 throughout; retain all unrelated formatting.
+        source = text.encode("utf-16-le")
+        pieces = []
+        cursor = 0
+        changes = []
+        result_entities = ArrayList()
+        delta = 0
+        for start, end, emote in replacements:
+            tiles = self._cached_tiles(account, emote.emote_id)
+            if not tiles:
+                raise RuntimeError("Смайл ещё не загружен")
+            pieces.append(source[cursor * 2:start * 2].decode("utf-16-le"))
+            replacement = "".join(alt for _, alt in tiles)
+            pieces.append(replacement)
+            length = _utf16_offsets(replacement)[-1]
+            position = start + delta
+            for document_id, alt in tiles:
+                entity = TLRPC.TL_messageEntityCustomEmoji()
+                entity.offset = position
+                entity.length = _utf16_offsets(alt)[-1]
+                entity.document_id = document_id
+                result_entities.add(entity)
+                position += int(entity.length)
+            changes.append((start, end, length))
+            delta += length - (end - start)
+            cursor = end
+        pieces.append(source[cursor * 2:].decode("utf-16-le"))
+
+        def mapped(position, is_end=False):
+            shift = 0
+            for start, end, length in changes:
+                if position <= start:
+                    break
+                if position < end:
+                    return start + shift + (length if is_end else 0)
+                shift += length - (end - start)
+            return position + shift
+
+        for original in (_java_list(entities) if entities is not None else []):
+            entity = self._copy_java_fields(original)
+            first = mapped(int(original.offset))
+            last = mapped(int(original.offset) + int(original.length), True)
+            if last > first:
+                entity.offset, entity.length = first, last - first
+                result_entities.add(entity)
+        ordered = ArrayList()
+        for entity in sorted(_java_list(result_entities), key=lambda item: int(item.offset)):
+            ordered.add(entity)
+        return "".join(pieces), ordered
+
+    def _prepare_media_submission(self, param):
+        if not self._alive or not self._enabled:
+            return
+        args = jarray(Object)(param.args)
+        account = int(args[0].getCurrentAccount())
+        if not self._premium(account) or args[1] is None:
+            return
+        entries = _java_list(args[1])
+        replacements = []
+        missing = {}
+        for info in entries:
+            caption = str(info.caption or "")
+            choices = getattr(self, "_wire_choices", {}).get((account, caption), {})
+            items = self._wire_replacements(account, caption, info.entities, choices)
+            replacements.append(items)
+            for _, _, emote in items:
+                if not self._cached_tiles(account, emote.emote_id):
+                    missing[emote.emote_id] = emote
+        if not any(replacements):
+            return
+        snapshot = ArrayList()
+        for info in entries:
+            copied = self._copy_java_fields(info)
+            if info.entities is not None:
+                copied.entities = ArrayList()
+                for entity in _java_list(info.entities):
+                    copied.entities.add(self._copy_java_fields(entity))
+            snapshot.add(copied)
+        args[1] = snapshot
+
+        def converted():
+            for index, items in enumerate(replacements):
+                if not items:
+                    continue
+                info = snapshot.get(index)
+                info.caption, info.entities = self._convert_wire(account, str(info.caption), info.entities, items)
+
+        if not missing:
+            converted()
+            param.args[1] = snapshot
+            return
+        # Pause the entire batch before Telegram constructs its media group.
+        # Pausing individual final sendMessage calls could split an album.
+        progress_texts = [str(entries[index].caption or "")
+                          for index, items in enumerate(replacements) if items]
+        self._defer_outgoing_operation(
+            param, args, account, missing, converted, progress_texts=progress_texts
+        )
+
+    def _prepare_document_submission(self, param, has_entities):
+        if not self._alive or not self._enabled:
+            return
+        args = jarray(Object)(param.args)
+        account = int(args[0].getCurrentAccount())
+        if not self._premium(account) or args[4] is None:
+            return
+        text = str(args[4])
+        choices = getattr(self, "_wire_choices", {}).get((account, text), {})
+        replacements = self._wire_replacements(account, text, args[5] if has_entities else None, choices)
+        missing = {emote.emote_id: emote for _, _, emote in replacements
+                   if not self._cached_tiles(account, emote.emote_id)}
+        if not missing:
+            return
+        for index in (1, 2, 3):
+            if args[index] is not None:
+                snapshot = ArrayList()
+                for item in _java_list(args[index]):
+                    snapshot.add(item)
+                args[index] = snapshot
+        # Leave caption extraction to Telegram/the final helper after all emoji
+        # are cached, so its document album is created without a partial pause.
+        self._defer_outgoing_operation(
+            param, args, account, missing, lambda: None, progress_texts=(text,)
+        )
+
+    def _prepare_outgoing(self, param, layout):
+        if not self._alive or not self._enabled:
+            return
+        account = self._input_account(param.thisObject)
+        if not self._premium(account):
+            return
+        args = jarray(Object)(param.args)
+        params = None
+        if layout[0] == "story":
+            params = args[0]
+            field = "caption"
+            value, entities = params.caption, None
+            if value is not None:
+                self._remember_choices(value, account)
+        elif layout[0] == "params":
+            params = args[0]
+            if params.retryMessageObject is not None:
+                return
+            field = "message" if params.message is not None else "caption"
+            value, entities = getattr(params, field), params.entities
+        else:
+            if layout[0] == "legacy" and args[16] is not None:
+                return
+            field = 1 if layout[0] == "edit" or args[0] is None else 0
+            value, entities = args[field], args[layout[1]]
+        if value is None:
+            return
+        text = str(value)
+        choices = getattr(self, "_wire_choices", {}).get((account, text), {})
+        replacements = self._wire_replacements(account, text, entities, choices)
+        if not replacements:
+            return
+        if params is not None and layout[0] != "story":
+            params = self._copy_java_fields(params)
+            args[0] = params
+        missing = {emote.emote_id: emote for _, _, emote in replacements
+                   if not self._cached_tiles(account, emote.emote_id)}
+        if missing and entities is not None:
+            snapshot = ArrayList()
+            for entity in _java_list(entities):
+                snapshot.add(self._copy_java_fields(entity))
+            entities = snapshot
+        if layout[0] == "story":
+            value = SpannableStringBuilder(value)
+
+        def converted():
+            if layout[0] == "story":
+                params.caption = self._convert_entities(value, account)
+                return
+            message, converted_entities = self._convert_wire(account, text, entities, replacements)
+            if params is not None:
+                setattr(params, field, message)
+                params.entities = converted_entities
+            else:
+                args[field], args[layout[1]] = message, converted_entities
+
+        if not missing:
+            converted()
+            for index in range(len(args)):
+                param.args[index] = args[index]
+            return
+        self._defer_outgoing_operation(
+            param, args, account, missing, converted, layout[0] == "edit", (text,)
+        )
+
+    def _defer_outgoing_operation(
+        self, param, args, account, missing, converted, editing=False, progress_texts=()
+    ):
+        # At this boundary the user has submitted a fixed message. Replay the
+        # same method/boxed arguments, retaining recipient, reply, media and dates.
+        method, owner = param.method, param.thisObject
+        token = object()
+        if not hasattr(self, "_outgoing"):
+            self._outgoing = {}
+        operation = {"remaining": set(missing), "generation": self._generation,
+                     "user_id": int(UserConfig.getInstance(account).getClientUserId())}
+        self._outgoing[token] = operation
+        for composer in self._matching_composer_owners(account, progress_texts):
+            self._show_send_progress(composer, token)
+        param.setResult(Integer(0) if editing else None)
+
+        def completed(emote_id, error):
+            if self._outgoing.get(token) is not operation:
+                return
+            if error:
+                self._outgoing.pop(token, None)
+                self._release_send_progress(token)
+                BulletinHelper.show_error(f"7TV: сообщение не отправлено: {error}")
+                return
+            operation["remaining"].discard(emote_id)
+            if operation["remaining"]:
+                return
+            self._outgoing.pop(token, None)
+            self._release_send_progress(token)
+            if (not self._alive or not self._premium(account)
+                    or self._generation != operation["generation"]
+                    or int(UserConfig.getInstance(account).getClientUserId()) != operation["user_id"]):
+                return
+            try:
+                converted()
+                method.invoke(owner, args)
+            except Exception as exc:
+                BulletinHelper.show_error(f"7TV: сообщение не отправлено: {exc}")
+
+        def prepare():
+            if not self._alive or self._generation != operation["generation"]:
+                self._outgoing.pop(token, None)
+                self._release_send_progress(token)
+                return
+            for emote in missing.values():
+                try:
+                    self._ensure_uploaded(account, emote,
+                        lambda error, emote_id=emote.emote_id: completed(emote_id, error))
+                except Exception as exc:
+                    completed(emote.emote_id, str(exc))
+                    return
+        run_on_ui_thread(prepare)
+
     @staticmethod
     def _send_context(enter_view):
         def identity(value):
             return int(System.identityHashCode(value)) if value is not None else 0
 
         fragment = enter_view.getParentFragment()
+        # Story replies and other embedded ChatActivityEnterViews have no chat
+        # fragment. Their own dialog_id and reply/story fields identify the target.
+        def field(name):
+            try:
+                return get_private_field(enter_view, name)
+            except Exception:
+                return None
         return (
-            int(fragment.getDialogId()),
+            int(fragment.getDialogId()) if fragment is not None else int(field("dialog_id") or 0),
             identity(enter_view.getReplyingMessageObject()),
             identity(enter_view.getEditingMessageObject()),
-            identity(fragment.getThreadMessage()),
-            identity(enter_view.JA.replyingQuote),
+            identity(fragment.getThreadMessage()) if fragment is not None else identity(field("replyingTopMessage")),
+            identity(field("replyingQuote")),
+            identity(field("storyItem")),
         )
+
+    @staticmethod
+    def _match_signature(matches):
+        return tuple((start, end, emote.emote_id, emote.channel, emote.provider)
+                     for start, end, emote in matches)
 
     def _defer_send(self, enter_view, args, editing):
         if not self._alive or not self._enabled:
             return False
-        editor = enter_view.messageEditText
+        editor = self._input_field(enter_view)
         if editor is None:
             return False
         key = int(System.identityHashCode(editor))
@@ -1988,9 +3907,10 @@ class SevenTvEmojisPlugin(BasePlugin):
         if enter_view.hasAudioToSend():
             return False
         plain = str(editor.getText())
+        matches = list(self._matches(plain, watcher.choices))
         missing = {
             emote.emote_id: emote
-            for _, _, emote in self._matches(plain, watcher.choices)
+            for _, _, emote in matches
             if not self._cached_tiles(watcher.account, emote.emote_id)
         }
         if not missing:
@@ -2003,23 +3923,31 @@ class SevenTvEmojisPlugin(BasePlugin):
             and previous["revision"] == watcher.revision
         ):
             return True
+        if previous is not None:
+            self._release_send_progress(previous["token"])
         token = object()
         pending = {
             "token": token, "view": WeakReference(enter_view), "text": plain,
             "account": watcher.account, "remaining": set(missing),
             "args": args, "editing": editing,
             "context": context, "revision": watcher.revision,
+            "emote_signature": self._match_signature(matches),
             "generation": self._generation,
             "user_id": int(UserConfig.getInstance(watcher.account).getClientUserId()),
         }
         self._pending[key] = pending
+        self._show_send_progress(enter_view, token)
         self._status = f"Загрузка {len(missing)} смайлов в Telegram…"
         for emote in missing.values():
-            self._ensure_uploaded(
-                watcher.account, emote,
-                lambda error, item_key=key, item_token=token, item_id=emote.emote_id:
-                    self._pending_done(item_key, item_token, item_id, error),
-            )
+            try:
+                self._ensure_uploaded(
+                    watcher.account, emote,
+                    lambda error, item_key=key, item_token=token, item_id=emote.emote_id:
+                        self._pending_done(item_key, item_token, item_id, error),
+                )
+            except Exception as exc:
+                self._pending_done(key, token, emote.emote_id, str(exc))
+                return True
         return True
 
     def _pending_done(self, key, token, emote_id, error):
@@ -2028,6 +3956,7 @@ class SevenTvEmojisPlugin(BasePlugin):
             return
         if error:
             self._pending.pop(key, None)
+            self._release_send_progress(token)
             self._status = f"Не удалось загрузить смайл: {error}"
             BulletinHelper.show_error(self._status)
             return
@@ -2035,20 +3964,26 @@ class SevenTvEmojisPlugin(BasePlugin):
         if pending["remaining"]:
             return
         self._pending.pop(key, None)
+        self._release_send_progress(token)
         enter_view = pending["view"].get()
         try:
             watcher = self._editors.get(key)
+            editor = self._input_field(enter_view) if enter_view is not None else None
             if (
-                enter_view is None or watcher is None
+                enter_view is None or watcher is None or editor is None
                 or not self._alive or not self._premium(pending["account"])
                 or self._generation != pending["generation"]
                 or watcher.revision != pending["revision"]
-                or not enter_view.messageEditText.isShown()
+                or not editor.isShown()
                 or enter_view.hasAudioToSend()
-                or str(enter_view.messageEditText.getText()) != pending["text"]
+                or str(editor.getText()) != pending["text"]
                 or self._send_context(enter_view) != pending["context"]
                 or int(UserConfig.getInstance(pending["account"]).getClientUserId()) != pending["user_id"]
             ):
+                return
+            current_matches = self._matches(pending["text"], watcher.choices)
+            if self._match_signature(current_matches) != pending["emote_signature"]:
+                BulletinHelper.show_error("Набор смайлов изменился. Проверьте сообщение и отправьте снова.")
                 return
             if pending["editing"]:
                 enter_view.doneEditingMessage()
@@ -2068,7 +4003,12 @@ class SevenTvEmojisPlugin(BasePlugin):
             self._waiting[key].append(callback)
             return
         self._waiting[key] = [callback]
-        parts = self._account_cache(account).setdefault("parts", {}).get(emote.emote_id, [])
+        cache = self._account_cache(account)
+        layouts = cache.setdefault("tile_layout", {})
+        if layouts.get(emote.emote_id) != _TILE_LAYOUT:
+            cache.setdefault("parts", {}).pop(emote.emote_id, None)
+            layouts[emote.emote_id] = _TILE_LAYOUT
+        parts = cache.setdefault("parts", {}).get(emote.emote_id, [])
         job = {
             "account": account, "emote": emote, "index": len(parts),
             "docs": list(parts), "stage": 0,
@@ -2093,10 +4033,14 @@ class SevenTvEmojisPlugin(BasePlugin):
 
         run_on_queue(worker)
 
+    def _emote_source_path(self, emote, extension):
+        rendition = "_3x" if emote.provider == "Twitch" else ""
+        return self._storage / f"source_{emote.emote_id}{rendition}.{extension}"
+
     def _prepare_tiles(self, emote):
         if emote.animation_url:
             return self._prepare_animated_tiles(emote)
-        source_path = self._storage / f"source_{emote.emote_id}.png"
+        source_path = self._emote_source_path(emote, "png")
         if not source_path.exists():
             self._download(emote.source_url, source_path)
         bitmap = BitmapFactory.decodeFile(str(source_path))
@@ -2107,22 +4051,25 @@ class SevenTvEmojisPlugin(BasePlugin):
         paths = []
         try:
             width, height = int(bitmap.getWidth()), int(bitmap.getHeight())
-            origins = _tile_origins(width, height)
+            self._source_dimensions[emote.emote_id] = (width, height)
+            bounds = self._emote_content_bounds(emote.emote_id, bitmap, False)
+            origins = _tile_origins(bounds[2] - bounds[0], bounds[3] - bounds[1])
             if not origins:
                 raise ValueError("7TV image has invalid dimensions")
             for index, (left, top) in enumerate(origins):
                 if not self._alive:
                     raise RuntimeError("Plugin unloaded during conversion")
-                path = self._storage / f"tile_{emote.emote_id}_{index}.png"
+                layout = _TILE_LAYOUT + "_"
+                path = self._storage / f"tile_{emote.emote_id}_{layout}{index}.png"
                 if not path.exists():
                     temp = self._temporary_path(path)
                     tile = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
                     tile.setDensity(0)
                     try:
                         canvas = Canvas(tile)
-                        offset_y = (100 - height) // 2 if height < 100 else -top
-                        offset_x = (100 - width) // 2 if width < 100 else -left
-                        canvas.drawBitmap(bitmap, float(offset_x), float(offset_y), None)
+                        paint = Paint(Paint.FILTER_BITMAP_FLAG)
+                        _draw_emote_tile(canvas, width, height, left, top,
+                            lambda x, y: canvas.drawBitmap(bitmap, x, y, paint), bounds)
                         stream = FileOutputStream(str(temp))
                         try:
                             if not tile.compress(Bitmap.CompressFormat.PNG, 100, stream):
@@ -2138,8 +4085,50 @@ class SevenTvEmojisPlugin(BasePlugin):
             bitmap.recycle()
         return paths
 
+    def _emote_content_bounds(self, emote_id, image, animated):
+        if not hasattr(self, "_content_bounds"):
+            self._content_bounds = {}
+        if emote_id in self._content_bounds:
+            return self._content_bounds[emote_id]
+        if not animated:
+            bounds = _bitmap_bounds(image)
+        else:
+            width, height = int(image.width()), int(image.height())
+            if width <= 0 or height <= 0 or width * height > 4 * 1024 * 1024:
+                raise ValueError("Invalid animation dimensions")
+            bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            bitmap.setDensity(0)
+            canvas, bounds = Canvas(bitmap), None
+            duration = max(1, int(image.duration()))
+            # Cover exactly every frame time used by every compression profile.
+            # A single union prevents the crop from jumping between frames.
+            times = set()
+            for _bitrate, fps in _VIDEO_PROFILES:
+                frames = max(1, math.ceil(min(3000, duration) * fps / 1000))
+                times.update(int(frame * duration / frames) for frame in range(frames))
+            try:
+                for timestamp in sorted(times):
+                    if not self._alive:
+                        raise RuntimeError("Plugin unloaded during animation analysis")
+                    bitmap.eraseColor(0)
+                    image.setTime(timestamp)
+                    image.draw(canvas, 0.0, 0.0)
+                    current = _bitmap_bounds(bitmap)
+                    if current is not None:
+                        bounds = current if bounds is None else (
+                            min(bounds[0], current[0]), min(bounds[1], current[1]),
+                            max(bounds[2], current[2]), max(bounds[3], current[3]))
+                        if bounds == (0, 0, width, height):
+                            break
+            finally:
+                bitmap.recycle()
+        if bounds is None:
+            raise ValueError("Смайл содержит только прозрачные пиксели")
+        self._content_bounds[emote_id] = bounds
+        return bounds
+
     def _prepare_animated_tiles(self, emote):
-        source_path = self._storage / f"source_{emote.emote_id}.gif"
+        source_path = self._emote_source_path(emote, "gif")
         if not source_path.exists():
             self._download(emote.animation_url, source_path)
         movie = Movie.decodeFile(str(source_path))
@@ -2147,7 +4136,9 @@ class SevenTvEmojisPlugin(BasePlugin):
             source_path.unlink(missing_ok=True)
             raise ValueError("Cannot decode animated 7TV GIF")
         width, height = int(movie.width()), int(movie.height())
-        origins = _tile_origins(width, height)
+        self._source_dimensions[emote.emote_id] = (width, height)
+        bounds = self._emote_content_bounds(emote.emote_id, movie, True)
+        origins = _tile_origins(bounds[2] - bounds[0], bounds[3] - bounds[1])
         if not origins:
             raise ValueError("7TV animation has invalid dimensions")
         source_duration = max(1, int(movie.duration()))
@@ -2155,7 +4146,8 @@ class SevenTvEmojisPlugin(BasePlugin):
         for index, (left, top) in enumerate(origins):
             if not self._alive:
                 raise RuntimeError("Plugin disabled during conversion")
-            path = self._storage / f"tile_{emote.emote_id}_{index}.webm"
+            layout = _TILE_LAYOUT + "_"
+            path = self._storage / f"tile_{emote.emote_id}_{layout}{index}.webm"
             quality_path = self._video_quality_path(path)
             if path.exists() and 0 < path.stat().st_size <= _VIDEO_TARGET_BYTES:
                 paths.append(str(path))
@@ -2197,14 +4189,14 @@ class SevenTvEmojisPlugin(BasePlugin):
                 if not pointer:
                     raise RuntimeError("Cannot initialise WebM encoder")
                 canvas = Canvas(tile)
+                bounds = self._emote_content_bounds(emote_id, movie, True)
                 for frame in range(frame_count):
                     if not self._alive:
                         raise RuntimeError("Plugin unloaded during WebM compression")
                     tile.eraseColor(0)
                     movie.setTime(int(frame * source_duration / frame_count))
-                    offset_y = (100 - height) // 2 if height < 100 else -top
-                    offset_x = (100 - width) // 2 if width < 100 else -left
-                    movie.draw(canvas, float(offset_x), float(offset_y))
+                    _draw_emote_tile(canvas, width, height, left, top,
+                        lambda x, y: movie.draw(canvas, x, y), bounds)
                     buffer.clear()
                     tile.copyPixelsToBuffer(buffer)
                     buffer.flip()
@@ -2231,14 +4223,15 @@ class SevenTvEmojisPlugin(BasePlugin):
         )
 
     def _recompress_rejected_tile(self, emote, index, path):
-        source_path = self._storage / f"source_{emote.emote_id}.gif"
+        source_path = self._emote_source_path(emote, "gif")
         if not source_path.exists():
             self._download(emote.animation_url, source_path)
         movie = Movie.decodeFile(str(source_path))
         if movie is None or movie.width() <= 0 or movie.height() <= 0:
             raise ValueError("Cannot decode animated 7TV GIF for recompression")
         width, height = int(movie.width()), int(movie.height())
-        origins = _tile_origins(width, height)
+        bounds = self._emote_content_bounds(emote.emote_id, movie, True)
+        origins = _tile_origins(bounds[2] - bounds[0], bounds[3] - bounds[1])
         if index < 0 or index >= len(origins):
             raise ValueError("Animated 7TV tile index is invalid")
         try:
@@ -2267,6 +4260,13 @@ class SevenTvEmojisPlugin(BasePlugin):
             return
         job["paths"] = paths
         cache = self._account_cache(job["account"])
+        job["layout"] = _TILE_LAYOUT if paths and Path(paths[0]).name.startswith(f"tile_{job['emote'].emote_id}_{_TILE_LAYOUT}_") else "native"
+        if job["layout"] == _TILE_LAYOUT:
+            layouts = cache.setdefault("tile_layout", {})
+            if layouts.get(job["emote"].emote_id) != _TILE_LAYOUT:
+                job["index"], job["docs"] = 0, []
+                cache.setdefault("parts", {}).pop(job["emote"].emote_id, None)
+                layouts[job["emote"].emote_id] = _TILE_LAYOUT
         if not cache["packs"] and not cache.get("packs_checked"):
             self._find_owned_pack(job)
             return
@@ -2610,6 +4610,10 @@ class SevenTvEmojisPlugin(BasePlugin):
     @staticmethod
     def _tile_keyword(job):
         identity = f"{job['emote'].emote_id}:{job['index']}"
+        if job.get("layout") == "fit10":
+            identity += ":fit10"
+        elif job.get("layout") == _TILE_LAYOUT:
+            identity += ":" + _TILE_LAYOUT
         return "seventv" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
 
     @staticmethod
@@ -2688,11 +4692,23 @@ class SevenTvEmojisPlugin(BasePlugin):
                            if int(document.id) in keyword_ids), None)
             if marked is not None:
                 return marked
-        # Telegram may turn an uploaded sticker document into a custom emoji
-        # with a different ID. Identify the one new document, independent of
-        # its position in the returned set.
-        added = [document for document in documents if int(document.id) not in before_ids]
-        return added[0] if len(added) == 1 else None
+        # Telegram may return a stale upload ID, and exteraGram builds which
+        # omit keyword fields cannot correlate by the marker. Pack documents
+        # retain insertion order, so when several unseen entries form a tail,
+        # the last one is the sticker from our add request. Refuse interleaved
+        # changes, which cannot be attributed safely.
+        added_indexes = [
+            index for index, document in enumerate(documents)
+            if int(document.id) not in before_ids
+        ]
+        if not added_indexes:
+            return None
+        if len(added_indexes) == 1:
+            return documents[added_indexes[0]]
+        first = added_indexes[0]
+        if added_indexes == list(range(first, len(documents))):
+            return documents[added_indexes[-1]]
+        return None
 
     @staticmethod
     def _media_response(document):
@@ -2737,11 +4753,12 @@ class SevenTvEmojisPlugin(BasePlugin):
         try:
             spans = text.getSpans(0, int(text.length()), Annotation)
         except Exception:
-            return None
+            text = SpannableStringBuilder(text)
+            spans = text.getSpans(0, int(text.length()), Annotation)
         replacements = []
         for marker in spans:
             emote = self._markers.get(int(System.identityHashCode(marker)))
-            if emote is None:
+            if not emote:
                 continue
             tiles = self._cached_tiles(account, emote.emote_id)
             if not tiles:
@@ -2751,6 +4768,17 @@ class SevenTvEmojisPlugin(BasePlugin):
             if start < 0 or end <= start or str(text.subSequence(start, end)) != emote.code:
                 continue
             replacements.append((start, end, marker, tiles))
+        # Captions/forwarding dialogs can copy the draft to a String and discard
+        # annotations before asking MediaDataController to extract entities.
+        offsets = _utf16_offsets(str(text))
+        choices = getattr(self, "_wire_choices", {}).get((int(account), str(text)), {})
+        for first, last, emote in self._matches(str(text), choices):
+            start, end = offsets[first], offsets[last]
+            if any(start < b and end > a for a, b, _, _ in replacements):
+                continue
+            tiles = self._cached_tiles(account, emote.emote_id)
+            if tiles:
+                replacements.append((start, end, None, tiles))
         if not replacements:
             return None
         builder = SpannableStringBuilder(text)
@@ -2760,7 +4788,8 @@ class SevenTvEmojisPlugin(BasePlugin):
         for start, end, marker, tiles in sorted(
             replacements, key=lambda item: item[0], reverse=True
         ):
-            builder.removeSpan(marker)
+            if marker is not None:
+                builder.removeSpan(marker)
             replacement = SpannableStringBuilder("")
             for document_id, alt in tiles:
                 part = SpannableString(alt)
