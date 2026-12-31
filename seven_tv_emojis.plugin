@@ -5987,23 +5987,10 @@ class SevenTvEmojisPlugin(BasePlugin):
                            if int(document.id) in keyword_ids), None)
             if marked is not None:
                 return marked
-        # Telegram may return a stale upload ID, and exteraGram builds which
-        # omit keyword fields cannot correlate by the marker. Pack documents
-        # retain insertion order, so when several unseen entries form a tail,
-        # the last one is the sticker from our add request. Refuse interleaved
-        # changes, which cannot be attributed safely.
-        added_indexes = [
-            index for index, document in enumerate(documents)
-            if int(document.id) not in before_ids
-        ]
-        if not added_indexes:
-            return None
-        if len(added_indexes) == 1:
-            return documents[added_indexes[0]]
-        first = added_indexes[0]
-        if added_indexes == list(range(first, len(documents))):
-            return documents[added_indexes[-1]]
-        return None
+        # A concurrent pack edit may append several unseen documents. Order
+        # alone does not identify our upload. Re-fetch on an ambiguous result.
+        added = [document for document in documents if int(document.id) not in before_ids]
+        return added[0] if len(added) == 1 else None
 
     @staticmethod
     def _media_response(document):

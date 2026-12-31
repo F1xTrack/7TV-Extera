@@ -8,16 +8,16 @@ import json
 import math
 import os
 import re
-import time
-from http.client import IncompleteRead
-from urllib.error import HTTPError, URLError
 import tempfile
+import time
 import unittest
+from http.client import IncompleteRead
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 
@@ -418,6 +418,10 @@ class TestPlugin(unittest.TestCase):
             "jclass": lambda name: EmojiSpan if name.endswith("AnimatedEmojiSpan") else type("Style", (), {}),
             "jarray": lambda _kind: lambda size: [0] * size, "jint": int, "Paint": Paint,
             "Boolean": bool, "Object": object, "View": NS(VISIBLE=0, INVISIBLE=4, GONE=8),
+            "SystemClock": NS(uptimeMillis=lambda: 10000),
+            "Theme": NS(getColor=lambda key: key, key_chat_emojiPanelBackground=1,
+                        key_windowBackgroundWhiteBlackText=2, key_windowBackgroundWhiteGrayText=3,
+                        key_windowBackgroundWhiteBlueText=4),
             "Bitmap": Bitmap, "Canvas": Canvas,
             "TextView": Widget,
             "FileOutputStream": lambda path: open(path, "wb"),
