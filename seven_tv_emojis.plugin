@@ -1548,13 +1548,13 @@ class SevenTvEmojisPlugin(BasePlugin):
                 or _seven_field(msg, "scheduled", False)):
             return
         actual = _seven_doc_spans(value)
-        if not actual or actual != _seven_entity_rows(msg.messageOwner):
+        if actual != _seven_entity_rows(msg.messageOwner):
             return
-        groups = self._owned_groups(account, actual, did, mid)
-        if not groups:
-            return
-        self._index_owner(account, did, mid, msg.messageOwner)
+        groups = self._owned_groups(account, actual, did, mid) if actual else []
+        if groups:
+            self._index_owner(account, did, mid, msg.messageOwner)
         copy = SpannableStringBuilder(value)
+        changed = False
         # Existing plain codes stay literal when another part of the message is edited.
         offsets = _utf16_offsets(str(value))
         for a, b, _ in self._matches(str(value), account=account):
@@ -1562,7 +1562,7 @@ class SevenTvEmojisPlugin(BasePlugin):
             if not any(first < y and last > x for x, y, _ in actual):
                 copy.setSpan(Annotation("seven_tv_literal", str(value)[a:b]), first, last,
                              Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        changed = False
+                changed = True
         for first, last, key, code, channel, ids in reversed(groups):
             emote = self._variant_by_id(account, key, code, channel)
             tiles = self._cached_tiles(account, key)
@@ -1649,10 +1649,11 @@ class SevenTvEmojisPlugin(BasePlugin):
                 loaded = _seven_field(fragment, "messages")
                 if loaded is not None:
                     for i in range(min(100, int(loaded.size())) - 1, -1, -1):
-                        m = loaded.get(i)
-                        if (m is not None and int(m.getId()) > 0 and int(m.getDialogId()) == did
-                                and not _seven_field(m, "scheduled", False) and m.isOutOwner()):
-                            self._index_owner(account, did, int(m.getId()), m.messageOwner)
+                        m = _seven_call(loaded, "get", i)
+                        mid = int(_seven_call(m, "getId", default=0) or 0)
+                        if (mid > 0 and _seven_call(m, "getDialogId") == did
+                                and not _seven_field(m, "scheduled", False) and _seven_call(m, "isOutOwner")):
+                            self._index_owner(account, did, mid, _seven_field(m, "messageOwner"))
             rows = sorted((r for r in book.records.values() if r["chat"] == did),
                           key=lambda r: r["id"], reverse=True)
             dialog = AlertDialogBuilder(fragment.getParentActivity())
@@ -2861,7 +2862,7 @@ class SevenTvEmojisPlugin(BasePlugin):
                 for span in watcher.spans
             )
             if has_preview and str(text.subSequence(first, last)) == emote.code:
-                watcher.pending_literal = first, last - count, emote.code
+                watcher.pending_literal = _seven_id(text), first, last - count, emote.code
                 return
 
     def _restore_emote_code(self, watcher, editable):
@@ -2869,7 +2870,11 @@ class SevenTvEmojisPlugin(BasePlugin):
         watcher.pending_literal = None
         if pending is None:
             return
-        first, remaining_end, code = pending
+        previous, first, remaining_end, code = pending
+        # setText("") after sending installs a new Editable. Only an in-place
+        # deletion in the original buffer can be a Backspace on our preview.
+        if previous != _seven_id(editable):
+            return
         watcher.busy = True
         try:
             # Replace afterTextChanged, never from the before/on callbacks.

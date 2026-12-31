@@ -25,4 +25,4 @@ jobs:
       - name: Check plugin source and editor behavior
         run: |
           python3 -m py_compile seven_tv_emojis.plugin
-          python3 -m unittest discover -s tests -p 'test_v5.py' -v
+          python3 -m unittest discover -s tests -v

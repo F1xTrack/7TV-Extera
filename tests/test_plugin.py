@@ -8,6 +8,9 @@ import json
 import math
 import os
 import re
+import time
+from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,14 +24,16 @@ from uuid import uuid4
 def load_plugin():
     tree = ast.parse((Path(__file__).parents[1] / "seven_tv_emojis.plugin").read_text())
     keep = {"_Emote", "SevenTvEmojisPlugin", "_SendHook", "_EntitiesHook",
-            "_EmojiPagerHook", "_EmojiPanelHook", "_PickerSearch", "_PickerSearchTouch",
-            "_PickerClick", "_PickerAdapter", "_EnterEmojiPanelHook"}
+            "_PickerClick", "_PickerAdapter", "_EnterEmojiPanelHook", "_PickerTouch",
+            "_PickerAction", "_PickerChannelClick", "_PickerLongClick", "_ComposerWatcher",
+            "_EmojiPagerHook", "_EmojiPanelHook", "_PickerSearch", "_PickerSearchTouch"}
     tree.body = [
         item for item in tree.body
         if isinstance(item, (ast.Assign, ast.FunctionDef))
         or isinstance(item, ast.ClassDef) and item.name in keep
     ]
     env = dict(
+        time=time, IncompleteRead=IncompleteRead, HTTPError=HTTPError, URLError=URLError, Object=object,
         json=json, math=math, os=os, re=re, tempfile=tempfile, hashlib=hashlib,
         Path=Path, Request=Request, urlopen=urlopen, urlparse=urlparse,
         BasePlugin=object, MethodHook=object,
@@ -194,18 +199,52 @@ class Bitmap:
     def recycle(self):
         self.recycled = True
 
+    def getPixels(self, out, offset, stride, x, y, width, height):
+        for row in range(height):
+            for col in range(width):
+                pixel = self.pixels[row + y][col + x]
+                out[offset + row * stride + col] = (pixel | 0xff000000) if pixel else 0
+
+
+class Paint:
+    FILTER_BITMAP_FLAG = 2
+
+    def __init__(self, flags):
+        self.flags = flags
+
 
 class Canvas:
+    """Nearest-neighbour sampling with the plugin's actual scale and translation."""
+
     def __init__(self, bitmap):
         self.bitmap = bitmap
+        self.dx, self.dy, self.sx, self.sy = 0, 0, 1, 1
+        self.stack = []
+
+    def save(self):
+        self.stack.append((self.dx, self.dy, self.sx, self.sy))
+
+    def restore(self):
+        self.dx, self.dy, self.sx, self.sy = self.stack.pop()
+
+    def translate(self, x, y):
+        self.dx += x * self.sx
+        self.dy += y * self.sy
+
+    def scale(self, x, y):
+        self.sx *= x
+        self.sy *= y
 
     def drawBitmap(self, source, x, y, _paint):
-        assert int(x) == x and int(y) == y
-        for row, values in enumerate(source.pixels):
-            for col, value in enumerate(values):
-                out_x, out_y = col + int(x), row + int(y)
-                if 0 <= out_x < 100 and 0 <= out_y < 100:
-                    self.bitmap.pixels[out_y][out_x] = value
+        xs = [math.floor((col + 0.5 - self.dx) / self.sx - x)
+              for col in range(self.bitmap.getWidth())]
+        for row, values in enumerate(self.bitmap.pixels):
+            sy = math.floor((row + 0.5 - self.dy) / self.sy - y)
+            if 0 <= sy < source.getHeight():
+                line = source.pixels[sy]
+                for col, sx in enumerate(xs):
+                    if 0 <= sx < len(line):
+                        values[col] = line[sx]
 
 
 class JavaInteger:
@@ -262,6 +301,8 @@ class Widget:
     """Minimal Android view boundary with real parenting and focus state."""
 
     VERTICAL = 1
+    HORIZONTAL = 0
+    ScaleType = NS(CENTER_CROP=1)
     AUTO_FIT = -1
     STRETCH_COLUMN_WIDTH = 2
     LayoutParams = staticmethod(lambda *args: args)
@@ -293,6 +334,14 @@ class Widget:
     def removeView(self, child):
         self.children.remove(child)
         child.parent = None
+
+    def removeAllViews(self):
+        for child in list(self.children):
+            self.removeView(child)
+
+    def removeTextChangedListener(self, listener):
+        if getattr(self, "watcher", None) is listener:
+            self.watcher = None
 
     def setText(self, text):
         self.text = text
@@ -366,6 +415,9 @@ class TestPlugin(unittest.TestCase):
             "send_request": lambda request, callback, account: self.requests.append((request, callback, account)),
             "BulletinHelper": NS(show_error=self.errors.append),
             "MediaDataController": NS(getInstance=lambda _account: NS(putStickerSet=self.put_sets.append)),
+            "jclass": lambda name: EmojiSpan if name.endswith("AnimatedEmojiSpan") else type("Style", (), {}),
+            "jarray": lambda _kind: lambda size: [0] * size, "jint": int, "Paint": Paint,
+            "Boolean": bool, "Object": object, "View": NS(VISIBLE=0, INVISIBLE=4, GONE=8),
             "Bitmap": Bitmap, "Canvas": Canvas,
             "TextView": Widget,
             "FileOutputStream": lambda path: open(path, "wb"),
@@ -387,6 +439,25 @@ class TestPlugin(unittest.TestCase):
             setattr(p, name, {})
         p._observe_uploads = lambda _account: None
         p._picker_adapter_hooks = set()
+        self.config.selectedAccount = 0
+        for name in ("_send_progress", "_send_progress_tokens", "_wire_choices", "_outgoing",
+                     "_source_dimensions", "_content_bounds", "_channel_profiles",
+                     "_channel_avatar_bitmaps", "_channel_avatar_urls", "_caption_jobs"):
+            setattr(p, name, {})
+        p._catalog_generation = 1
+        p._catalog_loading, p._catalog_errors = False, []
+        p._loading_channel_avatars, p._loading_previews, p._preview_errors = set(), set(), set()
+        p._picker_preview, p._channels_text, p._status = None, "", ""
+        p._remember_variants, p._suggestions = True, False
+        p._submit_network = lambda callback, **_kwargs: callback()
+        p.set_setting = lambda *args, **kwargs: None
+
+        def new_watcher(*, init_args):
+            peer = ENV["_ComposerWatcher"](*init_args)
+            peer.java = peer
+            return peer
+
+        self.enterContext(patch.object(ENV["_ComposerWatcher"], "new_instance", new_watcher, create=True))
 
         def hook_method(method, handler):
             self.hooked_methods.append(method)
@@ -402,6 +473,7 @@ class TestPlugin(unittest.TestCase):
     def composer(self, text="Wide", account=0):
         state = {"text": text, "reply": None, "edit": None, "dialog": 10, "shown": True}
         editor = NS(getText=lambda: state["text"], isShown=lambda: state["shown"])
+        editor.addTextChangedListener = lambda *_: None
         fragment = NS(getDialogId=lambda: state["dialog"], getThreadMessage=lambda: None)
         sent = []
         view = NS(messageEditText=editor, getParentFragment=lambda: fragment,
@@ -725,6 +797,7 @@ class TestPlugin(unittest.TestCase):
             "KEKW": Emote("t2x2", "KEKW", "03", "", ""),
         })
         status = Widget()
+        state["empty_title_ref"] = WeakRef(Widget())
         state["status_ref"] = WeakRef(status)
         refreshes = []
         peer = ENV["_PickerAdapter"](self.plugin, state)
@@ -733,7 +806,7 @@ class TestPlugin(unittest.TestCase):
         listener = ENV["_PickerSearch"](self.plugin, state)
         listener.afterTextChanged(" T2X2 ")
         self.assertEqual([item.code for item in state["items"]], ["KEKW", "Wide"])
-        self.assertEqual(status.text, "Смайлов: 2")
+        self.assertEqual(status.text, "Все каналы · 2")
         listener.afterTextChanged("wid")
         self.assertEqual(peer.getItem(0), "Wide")
         self.plugin._emotes["WideTwo"] = Emote("other", "WideTwo", "04", "", "")
@@ -742,7 +815,7 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(state["query"], "wid")
         listener.afterTextChanged("absent")
         self.assertEqual(peer.getCount(), 0)
-        self.assertEqual(status.text, "Ничего не найдено")
+        self.assertEqual(state["empty_title_ref"].get().text, "Ничего не найдено")
         listener.afterTextChanged("")
         self.assertEqual([item.code for item in state["items"]], [")", "KEKW", "Wide", "WideTwo"])
         self.assertEqual(refreshes, [2, 1, 2, 0, 4])
@@ -941,7 +1014,8 @@ class TestPlugin(unittest.TestCase):
         _owner, state, _draft, _selection, _calls = self.picker()
         dp = NS(dp=lambda value: value)
         theme = NS(getColor=lambda value: value, key_chat_emojiPanelBackground=1,
-                   key_windowBackgroundWhiteBlackText=2, key_windowBackgroundWhiteGrayText=3)
+                   key_windowBackgroundWhiteBlackText=2, key_windowBackgroundWhiteGrayText=3,
+                   key_windowBackgroundWhiteBlueText=4)
         adapter_class = ENV["_PickerAdapter"]
 
         def new_adapter(*, init_args):
@@ -954,13 +1028,16 @@ class TestPlugin(unittest.TestCase):
         self.plugin._emotes.update({str(i): Emote("t2x2", str(i), str(i), "", "") for i in range(1000)})
         with patch.dict(ENV, {
             "AndroidUtilities": dp, "LinearLayout": Widget, "AndroidEditText": Widget,
+            "HorizontalScrollView": Widget, "ImageView": Widget, "FrameLayout": Widget,
+            "GradientDrawable": Widget, "ColorDrawable": Widget,
             "TextView": Widget, "GridView": Widget, "Theme": theme,
-            "Gravity": NS(CENTER=1), "TextUtils": NS(TruncateAt=NS(END=1)),
+            "Gravity": NS(CENTER=1, CENTER_VERTICAL=2), "TextUtils": NS(TruncateAt=NS(END=1)),
             "jclass": lambda _name: Widget.LayoutParams,
         }), patch.object(adapter_class, "new_instance", new_adapter, create=True):
             root = self.plugin._ensure_picker_page(state)
             self.assertIs(root, self.plugin._ensure_picker_page(state))
-            self.assertEqual(len(root.children), 3)
+            self.assertEqual(len(root.children), 4)
+            self.assertEqual(set(state["channel_chips"]), {None, "$history", "$favorites", "t2x2"})
             self.assertEqual(loaded, [])
             peer = state["grid_adapter"]
             self.assertEqual(peer.getCount(), 1001)
@@ -1157,14 +1234,14 @@ class TestPlugin(unittest.TestCase):
         self.emote.code = ")"
         p._emotes = {")": self.emote}
         p._emotes_by_code = {")": [self.emote]}
-        # The live 7TV ')' rendition is 192x96: exactly two native-pixel tiles.
+        # The live 7TV ')' rendition is 192x96: exactly two compact tiles.
         pixels = [[row * 192 + col + 1 for col in range(192)] for row in range(96)]
         (p._storage / "source_01ABC.png").touch()
         self.enterContext(patch.dict(ENV, {"BitmapFactory": NS(decodeFile=lambda _path: Bitmap(copy.deepcopy(pixels)))}))
         _state, view, _watcher, sent = self.composer(")")
         p._defer_send(view, (), False)
         mutations = []
-        paths = [str(p._storage / f"tile_01ABC_{index}.png") for index in range(2)]
+        paths = [str(p._storage / f"tile_01ABC_compact_v2_{index}.png") for index in range(2)]
         for index, path in enumerate(paths):
             self.assertEqual(sent, [])
             self.assertEqual(self.uploads[-1][0], path)
@@ -1431,12 +1508,12 @@ class TestPlugin(unittest.TestCase):
         self.assertEqual(global_emote.emote_id, "twitch_25")
         self.assertEqual(global_emote.channel, ENV["_TWITCH_GLOBAL"])
         self.assertIsNone(global_emote.animation_url)
-        self.assertTrue(global_emote.source_url.endswith("/static/dark/2.0"))
+        self.assertTrue(global_emote.source_url.endswith("/static/dark/3.0"))
         item = self.twitch_item("t2xSpin", "emotesv2_abc", True)
         channel_emote = ENV["_parse_twitch_emotes"]([item], "t2x2")[0]
         self.assertEqual(channel_emote.provider, "Twitch")
         self.assertEqual(channel_emote.channel, "t2x2")
-        self.assertTrue(channel_emote.animation_url.endswith("/animated/dark/2.0"))
+        self.assertTrue(channel_emote.animation_url.endswith("/animated/dark/3.0"))
         self.assertTrue(channel_emote.preview_animation_url.endswith("/animated/dark/1.0"))
 
     def test_twitch_native_rejects_untrusted_cdn_and_invalid_ids(self):
@@ -1572,7 +1649,8 @@ class TestPlugin(unittest.TestCase):
         p._prepare_tiles = lambda _emote: ["one.png"]
         state, view, _watcher, sent = self.composer()
         p._defer_send(view, (), False)
-        self.delayed[0]()
+        for timeout in list(self.delayed):
+            timeout()
         p._on_upload_event(1, 0, ["one.png", object()])
         self.assertEqual(self.requests, [])
         self.assertEqual(sent, [])
@@ -1621,7 +1699,7 @@ class TestPlugin(unittest.TestCase):
         self.assertFalse(any(id(span) in p._visuals for span, _first, _last in result.spans))
         self.assertEqual(str(text), "😀 Wide Wide 🙂")
 
-    def test_native_pixel_tiles_reconstruct_wide_tall_and_small_sources(self):
+    def test_compact_tiles_reconstruct_wide_tall_and_small_sources(self):
         for width, height in ((260, 96), (217, 215), (33, 49), (2101, 1)):
             with self.subTest(width=width, height=height):
                 pixels = [[1 + row * width + col for col in range(width)] for row in range(height)]
@@ -1631,14 +1709,24 @@ class TestPlugin(unittest.TestCase):
                     paths = self.plugin._prepare_tiles(emote)
                 origins = ENV["_tile_origins"](width, height)
                 self.assertEqual(len(paths), len(origins))
-                for path, (left, top) in zip(paths, origins):
-                    tile = json.loads(Path(path).read_text())
+                self.assertEqual(len(origins), {260: 3, 217: 1, 33: 1, 2101: 8}[width])
+                tiles = [json.loads(Path(path).read_text()) for path in paths]
+                for tile in tiles:
                     self.assertEqual((len(tile), len(tile[0])), (100, 100))
-                    offset_x = (100 - width) // 2 if width < 100 else 0
-                    offset_y = (100 - height) // 2 if height < 100 else 0
-                    for row in range(min(100, height - top)):
-                        for col in range(min(100, width - left)):
-                            self.assertEqual(tile[row + offset_y][col + offset_x], pixels[row + top][col + left])
+                    self.assertTrue(any(any(row) for row in tile))
+                # Reconstruct the strip. Each pixel must land at the correct
+                # source position even across a tile boundary or one-pixel row.
+                scale = min(100 * len(tiles) / width, 100 / height)
+                x0 = (100 * len(tiles) - width * scale) / 2
+                y0 = (100 - height * scale) / 2 if height * scale >= 1 else 49.5
+                for row in range(100):
+                    actual = [v for tile in tiles for v in tile[row]]
+                    sy = math.floor((row + 0.5 - y0) / scale)
+                    expected = []
+                    for col in range(len(actual)):
+                        sx = math.floor((col + 0.5 - x0) / scale)
+                        expected.append(pixels[sy][sx] if 0 <= sx < width and 0 <= sy < height else 0)
+                    self.assertEqual(actual, expected)
 
     def test_failed_png_export_leaves_no_partial_cached_tile(self):
         (self.plugin._storage / "source_01ABC.png").touch()
@@ -1650,9 +1738,10 @@ class TestPlugin(unittest.TestCase):
     def animated_environment(self, fail_frame=False, output_sizes=(4,)):
         """Exercise the conversion workflow, stubbing only Android/JNI boundaries."""
         times, frames, encoders, stops = [], [], [], []
-        movie = NS(width=lambda: 150, height=lambda: 1, duration=lambda: 5000,
+        image = Bitmap([list(range(1, 201)) for _ in range(100)])
+        movie = NS(width=lambda: 200, height=lambda: 100, duration=lambda: 5000,
                    setTime=times.append,
-                   draw=lambda canvas, x, y: canvas.drawBitmap(Bitmap([list(range(1, 151))]), x, y, None))
+                   draw=lambda canvas, x, y: canvas.drawBitmap(image, x, y, None))
 
         def create_encoder(path, width, height, fps, bitrate):
             encoders.append((path, width, height, fps, bitrate))
@@ -1676,7 +1765,7 @@ class TestPlugin(unittest.TestCase):
         }
         self.enterContext(patch.dict(ENV, patches))
         self.enterContext(patch.object(Bitmap, "getByteCount", lambda _bitmap: 40000, create=True))
-        self.enterContext(patch.object(Bitmap, "eraseColor", lambda bitmap, _color: setattr(bitmap, "pixels", [[0] * 100 for _ in range(100)]), create=True))
+        self.enterContext(patch.object(Bitmap, "eraseColor", lambda bitmap, _color: setattr(bitmap, "pixels", [[0] * bitmap.getWidth() for _ in range(bitmap.getHeight())]), create=True))
         self.enterContext(patch.object(Bitmap, "copyPixelsToBuffer", lambda bitmap, target: setattr(target, "bitmap", bitmap), create=True))
         (self.plugin._storage / "source_01ABC.gif").touch()
         self.emote.animation_url = "unused"
@@ -1687,10 +1776,10 @@ class TestPlugin(unittest.TestCase):
         paths = self.plugin._prepare_tiles(self.emote)
         self.assertEqual(len(paths), 2)
         self.assertEqual(len(frames), 180)
-        self.assertEqual((times[0], times[89], times[90]), (0, 4944, 0))
+        self.assertEqual((times[-180], times[-91], times[-90]), (0, 4944, 0))
         self.assertTrue(all(entry[1:4] == (100, 100, 30) for entry in encoders))
         self.assertEqual(frames[0][1], list(range(1, 101)))
-        self.assertEqual(frames[90][1], list(range(101, 151)) + [0] * 50)
+        self.assertEqual(frames[90][1], list(range(101, 201)))
         self.assertEqual(stops, [1, 2])
 
     def test_failed_animation_leaves_no_partial_webm(self):

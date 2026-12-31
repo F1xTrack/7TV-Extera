@@ -258,6 +258,39 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(result.getSpanEnd(bold), 9)
         self.assertEqual(self.env["_seven_doc_spans"](result), [(0, 2, 31), (2, 4, 32), (10, 12, 999)])
 
+    def test_edit_preserves_an_existing_plain_alias_without_any_emoji(self):
+        value = doubles.RichText("Wide")
+        msg = NS(getDialogId=lambda: 42, getId=lambda: 92, isOutOwner=lambda: True,
+                 messageOwner=NS(message=str(value), entities=doubles.JList()))
+        param = NS(args=[value])
+        self.p._restore_edit_field(NS(getEditingMessageObject=lambda: msg), param)
+        choices = self.p._draft_choices(param.args[0], 0)
+        self.assertEqual(choices, {(0, 4): False})
+        self.assertIsNone(self.p._convert_entities(param.args[0], 0, choices))
+        self.assertEqual(value.spans, [])
+
+    def test_backspace_restores_code_but_native_clear_stays_empty(self):
+        for native_clear in (True, False):
+            with self.subTest(native_clear=native_clear):
+                editor = Field("Wide")
+                w = watcher(editor)
+                old = editor.getText()
+                mark, image = Marker("seven_tv_emote", "A|a"), doubles.ReplacementSpan()
+                w.spans = [mark, image]
+                for span in w.spans:
+                    old.setSpan(span, 0, 4, 33)
+                self.p._markers[id(mark)] = self.a
+                self.p._visuals[id(image)] = image
+                self.p._capture_emote_backspace(w, old, 0, 4, 0)
+                self.assertIsNotNone(w.pending_literal)
+                if native_clear:
+                    editor.text = doubles.RichText("")
+                else:
+                    old.replace(0, 4, "")
+                self.p._restore_emote_code(w, editor.text)
+                self.assertEqual(str(editor.text), "" if native_clear else "Wide")
+                self.assertEqual(w.choices, {} if native_clear else {(0, 4): False})
+
     def test_plain_messages_and_code_are_left_alone(self):
         self.assertIsNone(self.p._convert_entities(doubles.RichText("Wide"), 0))
         self.assertEqual(self.p._wire_replacements(0, "Wide", None, {}), [])
