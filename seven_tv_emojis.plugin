@@ -418,6 +418,14 @@ def _seven_call(obj, name, *args, default=None):
         return default
 
 
+def _seven_bool(value):
+    # Object[] callbacks and reflection may expose java.lang.Boolean objects.
+    # A boxed false can otherwise be truthy in Python.
+    if hasattr(value, "booleanValue"):
+        return bool(value.booleanValue())
+    return bool(value)
+
+
 def _seven_list(items):
     if items is None:
         return []
@@ -1464,7 +1472,7 @@ class SevenTvEmojisPlugin(BasePlugin):
         if not self._registry_enabled:
             return
         if event == NotificationCenter.messagesDeleted:
-            if len(args) > 2 and bool(args[2]):
+            if len(args) > 2 and _seven_bool(args[2]):
                 return
             book = self._book(account)
             if book:
@@ -1473,7 +1481,7 @@ class SevenTvEmojisPlugin(BasePlugin):
         if not self._enabled:
             return
         if event == NotificationCenter.messageReceivedByServer:
-            if len(args) >= 4 and (len(args) < 7 or not bool(args[6])):
+            if len(args) >= 4 and (len(args) < 7 or not _seven_bool(args[6])):
                 self._index_owner(account, int(args[3]), int(args[1]), args[2], confirmed=True)
         elif event == NotificationCenter.replaceMessagesObjects:
             for obj in _seven_list(args[1]):
@@ -1651,7 +1659,7 @@ class SevenTvEmojisPlugin(BasePlugin):
                     for i in range(min(100, int(loaded.size())) - 1, -1, -1):
                         m = _seven_call(loaded, "get", i)
                         mid = int(_seven_call(m, "getId", default=0) or 0)
-                        if (mid > 0 and _seven_call(m, "getDialogId") == did
+                        if (mid > 0 and int(_seven_call(m, "getDialogId", default=0) or 0) == did
                                 and not _seven_field(m, "scheduled", False) and _seven_call(m, "isOutOwner")):
                             self._index_owner(account, did, mid, _seven_field(m, "messageOwner"))
             rows = sorted((r for r in book.records.values() if r["chat"] == did),
@@ -1860,7 +1868,7 @@ class SevenTvEmojisPlugin(BasePlugin):
     def _prepare_native_edit(self, param, layout):
         # The in-chat editor in recent builds passes a MessageObject, not a String.
         msg = param.args[0]
-        if msg is None or not self._alive or not self._enabled or bool(param.args[layout[1]]):
+        if msg is None or not self._alive or not self._enabled or _seven_bool(param.args[layout[1]]):
             return
         account = self._input_account(param.thisObject)
         if not self._premium(account):
@@ -4794,7 +4802,7 @@ class SevenTvEmojisPlugin(BasePlugin):
         copied = jclass(str(clazz.getName()))()
         fields = clazz.getFields()
         primitive_boxes = {
-            "boolean": lambda item: Boolean(bool(item)),
+            "boolean": lambda item: Boolean(_seven_bool(item)),
             "byte": lambda item: Byte(int(item)),
             "char": lambda item: Character(str(item)[0]),
             "short": lambda item: Short(int(item)),

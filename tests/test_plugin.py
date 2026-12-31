@@ -61,8 +61,14 @@ class JList:
     def __iter__(self):
         raise TypeError("'Array list' object is not iterable")
 
-    def add(self, value):
-        self._items.append(value)
+    def add(self, *args):
+        if len(args) == 1:
+            self._items.append(args[0])
+            return True
+        index, item = args
+        if not 0 <= index <= len(self._items):
+            raise IndexError(index)
+        self._items.insert(index, item)
 
     def size(self):
         return len(self._items)

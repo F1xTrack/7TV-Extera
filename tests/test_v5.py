@@ -1,6 +1,7 @@
 """v5 round trips at the Android/Telegram boundary. No network or real account."""
 import ast
 import copy
+import sys
 import tempfile
 import time
 import unittest
@@ -223,6 +224,63 @@ class EditorTests(unittest.TestCase):
         m.entities = doubles.JList()
         self.p._index_owner(0, -89, 10, m)
         self.assertFalse(book.records)
+
+    def test_registry_actions_only_edit_in_active_chat(self):
+        dialogs, opened, scrolled = [], [], []
+
+        class Dialog:
+            def __init__(self, _activity):
+                pass
+
+            def set_title(self, title):
+                self.title = title
+
+            def set_items(self, labels, callback):
+                self.labels, self.select = labels, callback
+
+            def set_negative_button(self, *_):
+                pass
+
+            def show(self):
+                dialogs.append(self)
+
+        owner = NS(entities=doubles.JList([TL_messageEntityCustomEmoji(0, 93)]))
+        msg = NS(getId=lambda: 67, getDialogId=lambda: 42, isOutOwner=lambda: True,
+                 canEditMessage=lambda chat: True, messageOwner=owner)
+        editor = NS(getEditingMessageObject=lambda: None, hasAudioToSend=lambda: False)
+        chat = NS(getCurrentAccount=lambda: 0, getDialogId=lambda: 42, getParentActivity=object,
+                  messages=doubles.JList([NS(), msg]), messagesDict=[{67: msg}],
+                  getChatActivityEnterView=lambda: editor, getCurrentChat=lambda: None,
+                  JA=NS(startEditingMessageObject=opened.append),
+                  scrollToMessageId=lambda *args: scrolled.append(args))
+        self.env["get_last_fragment"] = lambda: chat
+        with patch.dict(sys.modules, {"ui.alert": NS(AlertDialogBuilder=Dialog)}):
+            self.p._open_registry()
+            self.assertEqual(len(dialogs), 1, self.logs)
+            self.assertIn("#67", dialogs[0].labels[0])
+            dialogs[0].select(None, 0)
+            dialogs[1].select(None, 0)
+            self.assertEqual(opened, [msg])
+            chat.messagesDict[0].clear()
+            dialogs[1].select(None, 0)
+            self.assertEqual(scrolled, [(67, 0, True, 0, True, 0)])
+            self.env["get_last_fragment"] = lambda: object()
+            dialogs[1].select(None, 1)
+            self.assertEqual(len(scrolled), 1)
+            self.assertEqual(len(opened), 1)
+
+    def test_boxed_false_for_server_edit_and_deletion(self):
+        boxed_false = NS(booleanValue=lambda: False)
+        msg = NS(getId=lambda: 77, getDialogId=lambda: 42, editingMessage="Wide",
+                 editingMessageEntities=doubles.JList())
+        self.p._stash(0, 42, "Wide", {(0, 4): self.b})
+        self.p._prepare_native_edit(NS(thisObject=NS(), args=[msg, boxed_false]), ("native_edit", 1))
+        self.assertEqual(msg.editingMessage, "🙂")
+        owner = NS(entities=msg.editingMessageEntities)
+        self.p._message_notification(1, 0, [-1, 77, owner, 42, 0, 0, boxed_false])
+        self.assertIn((42, 77), self.p._book(0).records)
+        self.p._message_notification(3, 0, [doubles.JList([77]), 0, boxed_false])
+        self.assertFalse(self.p._book(0).records)
 
     def test_malformed_registry_and_limit(self):
         b = self.p._book(0)
