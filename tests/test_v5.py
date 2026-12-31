@@ -82,7 +82,7 @@ class EditorTests(unittest.TestCase):
         compile(src, "seven_tv_emojis.plugin", "exec")
         tree = ast.parse(src)
         tree.body = [node for node in tree.body if isinstance(node, ast.ClassDef)
-                     and node.name in ("_SevenBook", "_CaptionHook", "_EditFieldHook")]
+                     and node.name in ("_SevenBook", "_CaptionHook", "_CaptionCommitHook", "_EditFieldHook")]
         exec(compile(tree, "seven_tv_emojis.plugin", "exec"), env)
         self.users = [111, 222]
         self.logs = []
@@ -354,6 +354,167 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(self.p._wire_replacements(0, "Wide", None, {}), [])
         self.assertEqual(self.p._wire_replacements(0, "Wide", doubles.JList([TL_messageEntityCode()]),
                                                   {(0, 4): self.b}), [])
+
+    def _caption_editor(self, text="", kind="viewer"):
+        p = self.p
+        p.__dict__.pop("_decorate", None)  # exercise real span removal and rendering
+        p._suggestions = False
+        p._previews = {}
+        p._load_preview = lambda _: None
+        p._caption_frames = getattr(p, "_caption_frames", [])
+        p._panels = {}
+        p._media_accounts = {}
+        editor = Field(text)
+        w = self.env["_ComposerWatcher"](p, editor, 0)
+        w.uid, w.dialog, w.caption_kind = self.users[0], 42, kind
+        p._editors[id(editor)] = w
+        p._decorate(w, editor.text)
+        self.assertFalse(self.logs)
+        return w, editor
+
+    def _backspace_tag(self, w, editor):
+        old = editor.text
+        end = old.length()
+        start = end - 4
+        image = doubles.ReplacementSpan()
+        old.setSpan(image, start, end, 33)
+        w.spans.append(image)
+        self.p._visuals[id(image)] = image
+        w.beforeTextChanged(old, start, 4, 0)
+        old.replace(start, end, "")
+        w.onTextChanged(old, start, 4, 0)
+        w.afterTextChanged(old)
+        self.assertFalse(self.logs)
+        self.assertIs(w.choices[start, end], False)
+        self.assertEqual(str(old.subSequence(start, end)), "Wide")
+
+    def _set_caption(self, w, editor, value):
+        old, new = editor.text, doubles.RichText(value)
+        w.beforeTextChanged(old, 0, old.length(), new.length())
+        editor.text = new
+        w.onTextChanged(new, 0, old.length(), new.length())
+        w.afterTextChanged(new)
+        self.assertFalse(self.logs)
+
+    def _entity_copy(self, value):
+        controller, box = object(), [value]
+        self.p._media_accounts[id(controller)] = 0
+        self.env["_EntitiesHook"](self.p).before_hooked_method(NS(thisObject=controller, args=[box, False]))
+        self.assertFalse(self.logs)
+        return box[0]
+
+    def test_caption_backspace_done_then_send_without_custom_entity(self):
+        src, viewer = self._caption_editor("Wide")
+        dst, sheet = self._caption_editor(kind="sheet")
+        self._backspace_tag(src, viewer)
+        # Native setText can copy a live Android Annotation by reference.
+        self._set_caption(dst, sheet, viewer.text)
+        self.assertEqual(dst.choices, {(0, 4): False})
+        self.assertEqual(self.p._read_markers(viewer.text, 0), {(0, 4): False})
+        saved = self._entity_copy(viewer.text)
+        self.assertIsNot(saved, viewer.text)
+        self._set_caption(dst, sheet, saved)
+        self._set_caption(src, viewer, saved)
+        self.assertEqual(str(sheet.text), "Wide")
+        self.assertEqual(self.env["_seven_doc_spans"](self._entity_copy(sheet.text)), [])
+        self.p._stash(0, 42, "Wide", {(0, 4): self.b})
+        info = NS(caption="Wide", originalPhotoEntry=NS(caption=saved), entities=None)
+        args = [NS(getCurrentAccount=lambda: 0), doubles.JList([info]), 42]
+        self.p._prepare_media_submission(NS(args=args))
+        self.assertEqual(args[1].get(0).caption, "Wide")
+        self.assertIsNone(args[1].get(0).entities)
+        # No upload or second tap even without cached documents.
+        self.p._account_cache(0)["emotes"].clear()
+        self.p._bind_caption = lambda *_: dst
+        self.p._ensure_uploaded = lambda *_: self.fail("attempted to upload literal")
+        self.p._check_caption(NS(thisObject=NS(), setResult=lambda _: self.fail("send was blocked")), False)
+        self.assertEqual(self.p._wire_for(0, 42, "Wide"), {(0, 4): False})
+
+    def test_caption_mixed_identical_tags_keep_only_the_selected_emoji(self):
+        self.p._book(0).touch(self.b, True)
+        src, viewer = self._caption_editor("😀 Wide Wide")
+        self._backspace_tag(src, viewer)
+        saved = self._entity_copy(viewer.text)
+        self.assertEqual(str(saved), "😀 🙂 Wide")
+        self.assertEqual(self.env["_seven_doc_spans"](saved), [(3, 5, 93)])
+        self.assertEqual(self.p._read_markers(saved, 0), {(6, 10): False})
+        dst, sheet = self._caption_editor(kind="sheet")
+        self._set_caption(dst, sheet, saved)
+        again = self._entity_copy(sheet.text)
+        self.assertEqual(str(again), str(saved))
+        self.assertEqual(self.env["_seven_doc_spans"](again), [(3, 5, 93)])
+        self.assertEqual(self.p._draft_choices(sheet.text, 0, dst.choices), {(6, 10): False})
+
+    def test_caption_plain_string_handoff_is_scoped_to_done_and_first_photo(self):
+        src, viewer = self._caption_editor("  Wide")
+        dst, sheet = self._caption_editor(kind="sheet")
+        self._backspace_tag(src, viewer)
+        wrapper = NS(getEditText=lambda: viewer)
+        container = NS(editText=wrapper)
+        provider = NS(getPhotoIndex=lambda _: 0, getSelectedCount=lambda: 2)
+        owner = NS(placeProvider=provider, getCaptionView=lambda: container, currentAccount=0,
+                   getCurrentIndex=lambda: 8, getDialogId=lambda: 42, parentChatActivity=NS())
+        done = self.env["_CaptionCommitHook"](self.p, False)
+        apply = self.env["_CaptionCommitHook"](self.p, True)
+        done.before_hooked_method(NS(thisObject=container))
+        self._set_caption(src, viewer, "  Wide")
+        self.assertEqual(src.choices, {(2, 6): False})
+        apply.before_hooked_method(NS(thisObject=owner))
+        self._set_caption(dst, sheet, "Wide")
+        self.assertEqual(dst.choices, {(0, 4): False})
+        dst.dialog = 500
+        self._set_caption(dst, sheet, "Wide")
+        self.assertFalse(dst.choices)
+        dst.dialog = 42
+        apply.after_hooked_method(None)
+        done.after_hooked_method(None)
+        self.assertEqual(self.p._caption_frames, [])
+        self._set_caption(dst, sheet, "Wide")
+        self.assertFalse(dst.choices)
+        self.assertIs(self.p._read_markers(sheet.text, 0)[0, 4], self.a)
+        provider.getPhotoIndex = lambda _: 1
+        apply.before_hooked_method(NS(thisObject=owner))
+        self._set_caption(dst, sheet, "Wide")
+        self.assertFalse(dst.choices)
+        apply.after_hooked_method(None)
+
+    def test_caption_ime_commit_and_deliberate_reselection(self):
+        w, editor = self._caption_editor("Wide")
+        self._backspace_tag(w, editor)
+        w.beforeTextChanged(editor.text, 0, 4, 4)
+        editor.text.spans.clear()
+        w.onTextChanged(editor.text, 0, 4, 4)
+        w.afterTextChanged(editor.text)
+        self.assertEqual(w.choices, {(0, 4): False})
+        self.p._insert_composer_emote(w, editor, 0, 4, self.b)
+        self.assertIs(w.choices[0, 4], self.b)
+        self.assertEqual(self.env["_seven_doc_spans"](self._entity_copy(editor.text)), [(0, 2, 93)])
+
+    def test_caption_literal_has_priority_over_duplicate_preview_markers(self):
+        for order in (True, False):
+            value = doubles.RichText("Wide")
+            marks = [Marker("seven_tv_literal", "Wide"), Marker("seven_tv_emote", "A|a")]
+            for m in (marks if order else reversed(marks)):
+                value.setSpan(m, 0, 4, 33)
+            self.assertEqual(self.p._draft_choices(value, 0), {(0, 4): False})
+            self.assertIsNone(self.p._convert_entities(value, 0, {(0, 4): self.a}))
+
+    def test_late_thumbnail_does_not_reopen_literal_caption(self):
+        w, editor = self._caption_editor("Wide")
+        self._backspace_tag(w, editor)
+        self.p._previews["A"] = object()
+        changes, rows = [], []
+        self.p._decorate = lambda *a, **k: changes.append(a)
+        self.p._bind_composer_suggestion_preview = rows.append
+        w.suggestion_popup = NS(isShowing=lambda: False)
+        w.suggestion_records = [{"emote": self.a}, {"emote": self.b}]
+        self.p._refresh_composer_preview("A")
+        self.assertFalse(changes)
+        self.assertFalse(rows)
+        w.suggestion_popup = NS(isShowing=lambda: True)
+        self.p._refresh_composer_preview("B")
+        self.assertEqual(rows, [{"emote": self.b}])
+        self.assertEqual(w.choices, {(0, 4): False})
 
     def test_document_cached_caption_entities_remapped(self):
         self.p._stash(0, 42, "😀 Wide tail", {(3, 7): self.b})
